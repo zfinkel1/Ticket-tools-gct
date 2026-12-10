@@ -97,11 +97,12 @@ def maybe_run_presale_email():
 
 
 # ── SeatGeek hidden-listing alert ─────────────────────────────────────────────
-# Every SG_CHECK_MIN minutes, pulls GCT's SeatGeek listings (read-only) and emails
-# SG_ALERT_EMAIL_TO about listings SeatGeek is hiding from buyers. Gated behind
-# SG_LISTING_ALERTS_ENABLED=1 and SEATGEEK_SELLER_TOKEN. See seatgeek_listings.py.
+# Every SG_CHECK_MIN minutes, pulls GCT's SeatGeek listings (read-only) to track
+# which are hidden from buyers; once a day (SG_DIGEST_HOUR Central) it emails
+# SG_ALERT_EMAIL_TO the list. Gated behind SG_LISTING_ALERTS_ENABLED=1 and
+# SEATGEEK_SELLER_TOKEN. See seatgeek_listings.py.
 SG_ALERT = os.path.join(HERE, "seatgeek_listings.py")
-SG_CHECK_MIN = int(os.environ.get("SG_CHECK_MIN", "15"))
+SG_CHECK_MIN = int(os.environ.get("SG_CHECK_MIN", "60"))
 _sg_last_run = 0.0
 
 

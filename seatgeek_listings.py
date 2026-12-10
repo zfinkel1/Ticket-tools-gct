@@ -11,11 +11,14 @@ or date didn't match a SeatGeek event, i.e. the tickets were listed wrong.
 READ-ONLY. The seller token can also edit, delete and PURGE listings. This
 script only ever sends GET /listings (enforced in _sg_get) and never writes.
 
-One email per check, NEW problems only:
-  - a listing has to stay hidden for SG_GRACE_MIN (30) minutes before it alerts,
-    so brand-new listings SeatGeek hasn't matched yet don't cause noise
-  - each hidden listing alerts once; it alerts again only if it gets fixed and
-    then breaks again, or the reason changes
+Emails (SG_ALERT_MODE):
+  - daily (default): one email a day at SG_DIGEST_HOUR (9) Central listing EVERY
+    hidden listing, new ones since the last email marked NEW, or an all-clear.
+    Checks in between only track how long each listing has been hidden.
+  - instant: email new problems on the check that finds them, each one once
+    (again only if it gets fixed and then breaks again, or the reason changes)
+  - either way a listing has to stay hidden SG_GRACE_MIN (30) minutes first, so
+    brand-new listings SeatGeek hasn't matched yet don't cause noise
   - every email attaches a CSV of ALL listings hidden right now
   - if SeatGeek can't be reached for SG_FAIL_ALERT_AFTER checks in a row, one
     "alert is down" email goes out so a silent failure can't look like "all good"
@@ -54,6 +57,11 @@ SENDGRID_API_KEY = os.environ.get("SENDGRID_API_KEY", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "noreply@sportscardnetwork.ai")
 EMAIL_TO = os.environ.get("SG_ALERT_EMAIL_TO", "")
 GRACE_MIN = int(os.environ.get("SG_GRACE_MIN", "30"))
+# daily: one email a day at SG_DIGEST_HOUR Central with EVERY hidden listing (new ones
+# marked), or an all-clear. Checks between emails only track how long each listing
+# has been hidden. instant: email new problems on the check that finds them.
+ALERT_MODE = os.environ.get("SG_ALERT_MODE", "daily").strip().lower()
+DIGEST_HOUR = int(os.environ.get("SG_DIGEST_HOUR", "9"))
 FAIL_ALERT_AFTER = int(os.environ.get("SG_FAIL_ALERT_AFTER", "4"))
 STATE_DIR = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or os.path.join(HERE, "state")
 STATE_FILE = os.path.join(STATE_DIR, "seatgeek_listing_alert_state.json")
@@ -370,8 +378,9 @@ def _suggest_html(sugs):
     return ('<div style="margin-top:4px;color:#555">SeatGeek has: ' + "; ".join(items) + "</div>")
 
 
-def build_email(new_rows, still_hidden, total_listings):
+def build_email(new_rows, still_hidden, total_listings, daily=False):
     n = len(new_rows)
+    n_new = sum(1 for r in new_rows if r.get("new"))
     shown = new_rows[:MAX_ROWS_IN_EMAIL]
     by_event = {}
     for r in shown:
@@ -389,6 +398,8 @@ def build_email(new_rows, still_hidden, total_listings):
             sec_row = html.escape(f"Sec {l.get('section') or '?'}, Row {l.get('row') or '?'}")
             if seats(l):
                 sec_row += html.escape(f", Seats {seats(l)}")
+            if daily and r.get("new"):
+                sec_row = '<b style="color:#c0392b">NEW</b> ' + sec_row
             trs.append(
                 f"<tr><td {td}>{sec_row}</td>"
                 f"<td {td}>{html.escape(str(l.get('quantity') or ''))}</td>"
@@ -407,23 +418,47 @@ def build_email(new_rows, still_hidden, total_listings):
     if n > len(shown):
         more = f'<p style="color:#555">And {n - len(shown)} more in the attached CSV.</p>'
     still = ""
-    if still_hidden:
+    if still_hidden and not daily:
         still = (f'<p style="color:#555">{still_hidden} listing{"s" if still_hidden != 1 else ""} from earlier '
                  f'alerts {"are" if still_hidden != 1 else "is"} still hidden. The attached CSV has every hidden listing.</p>')
-    intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from buyers. "
-             f"The reason comes from SeatGeek. Once a listing is fixed it shows up again on the next sync.")
+    if daily:
+        intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from buyers "
+                 f"right now ({n_new} new since the last email). The reason comes from SeatGeek. "
+                 f"Once a listing is fixed it shows up again on the next sync.")
+        footer = (f"Checked {total_listings:,} SeatGeek listings. Listings hidden for less than "
+                  f"{GRACE_MIN} minutes wait for the next email.")
+    else:
+        intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from buyers. "
+                 f"The reason comes from SeatGeek. Once a listing is fixed it shows up again on the next sync.")
+        footer = (f"Checked {total_listings:,} SeatGeek listings. "
+                  f"Only listings hidden for {GRACE_MIN}+ minutes are sent, and each one is sent once.")
     body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:900px">'
             f"<p>{html.escape(intro)}</p>{''.join(blocks)}{more}{still}"
-            f'<p style="font-size:11px;color:#999;margin-top:24px">Checked {total_listings:,} SeatGeek listings. '
-            f"Only listings hidden for {GRACE_MIN}+ minutes are sent, and each one is sent once.</p>"
+            f'<p style="font-size:11px;color:#999;margin-top:24px">{html.escape(footer)}</p>'
             f"</body></html>")
 
+    if daily:
+        if n == 1:
+            l = new_rows[0]["listing"]
+            subject = (f"SeatGeek daily: 1 listing not showing ({l.get('event') or 'unknown event'}, "
+                       f"{fmt_date(l.get('event_date'))})")
+        else:
+            subject = f"SeatGeek daily: {n} listings not showing ({n_new} new)"
+        return subject, body
     if n == 1:
         l = new_rows[0]["listing"]
         subject = f"SeatGeek: 1 listing not showing ({l.get('event') or 'unknown event'}, {fmt_date(l.get('event_date'))})"
     else:
         events = {(r['listing'].get('event'), r['listing'].get('event_date')) for r in new_rows}
         subject = f"SeatGeek: {n} listings not showing across {len(events)} event{'s' if len(events) != 1 else ''}"
+    return subject, body
+
+
+def all_clear_email(total_listings):
+    subject = f"SeatGeek daily: all {total_listings:,} listings showing"
+    body = ('<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222">'
+            f"<p>All {total_listings:,} Gold Coast listings on SeatGeek are visible to buyers. "
+            "Nothing to fix today.</p></body></html>")
     return subject, body
 
 
@@ -495,10 +530,10 @@ def run(send=False, now=None, getter=None, sender=None, state=None, persist=True
     for lid, (l, sig, pairs) in current.items():
         h = hidden[lid]
         since = datetime.fromisoformat(h["since"])
-        row = {"id": lid, "listing": l, "pairs": pairs,
+        due = (now - since) >= grace if send else True  # dry run previews everything hidden now
+        row = {"id": lid, "listing": l, "pairs": pairs, "aged": due,
                "since_central": since.astimezone(CENTRAL).strftime("%Y-%m-%d %H:%M")}
         rows_all.append(row)
-        due = (now - since) >= grace if send else True  # dry run previews everything hidden now
         if not h.get("alerted") and due:
             rows_new.append(row)
 
@@ -513,26 +548,49 @@ def run(send=False, now=None, getter=None, sender=None, state=None, persist=True
     print(f"[sg-alert] {len(listings)} listings, {len(current)} hidden (future events), "
           f"{len(rows_new)} new to alert, {still_hidden} already alerted", flush=True)
 
-    if rows_new:
-        for r in rows_new:
+    daily = ALERT_MODE != "instant"
+    local = now.astimezone(CENTRAL)
+    today_str = local.strftime("%Y-%m-%d")
+    if daily:
+        email_due = (not send) or (local.hour >= DIGEST_HOUR and st.get("last_digest") != today_str)
+        to_email = [r for r in rows_all if r["aged"]] if email_due else []
+        if email_due and send and not to_email and rows_all:
+            email_due = False  # hidden listings still inside the grace window: never send an all-clear
+        for r in to_email:
+            r["new"] = not hidden[r["id"]].get("alerted")
+    else:
+        email_due = bool(rows_new)
+        to_email = rows_new
+    summary["emailed_rows"] = 0
+
+    if email_due:
+        for r in to_email:
             if any(t in ("no_event_match", "unmatched") for t, _ in r["pairs"]):
                 r["suggest"] = suggest(r["listing"])
-        subject, body = build_email(rows_new, still_hidden, len(listings))
-        csv_text = build_csv(rows_all)
+        if to_email:
+            subject, body = build_email(to_email, still_hidden, len(listings), daily=daily)
+        else:
+            subject, body = all_clear_email(len(listings))
+        csv_text = build_csv(rows_all) if rows_all else None
         if send:
             try:
                 sender(subject, body, csv_text, f"seatgeek-hidden-listings-{today}.csv")
-                for r in rows_new:
+                for r in to_email:
                     hidden[r["id"]]["alerted"] = now_iso
+                if daily:
+                    st["last_digest"] = today_str  # latch only after a successful send
                 summary["sent"] = True
-                print(f"[sg-alert] emailed {len(rows_new)} new hidden listing(s) to {', '.join(recipients())}", flush=True)
+                summary["emailed_rows"] = len(to_email)
+                print(f"[sg-alert] emailed {len(to_email)} hidden listing(s) to {', '.join(recipients())}", flush=True)
             except Exception as e:
                 print(f"[sg-alert] email failed, will retry next check: {e}", flush=True)
         else:
             with open(PREVIEW_FILE, "w", encoding="utf-8") as f:
                 f.write(f"<!-- Subject: {html.escape(subject)} -->\n{body}")
-            with open(PREVIEW_FILE.replace(".html", ".csv"), "w", encoding="utf-8", newline="") as f:
-                f.write(csv_text)
+            if csv_text:
+                with open(PREVIEW_FILE.replace(".html", ".csv"), "w", encoding="utf-8", newline="") as f:
+                    f.write(csv_text)
+            summary["emailed_rows"] = len(to_email)
             print(f"[sg-alert] DRY RUN, nothing sent. Subject: {subject}", flush=True)
             print(f"[sg-alert] preview: {PREVIEW_FILE}", flush=True)
         summary["subject"] = subject
