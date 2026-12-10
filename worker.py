@@ -96,6 +96,29 @@ def maybe_run_presale_email():
         _mark_presale_sent(daystr)  # latch ONLY on success
 
 
+# ── SeatGeek hidden-listing alert ─────────────────────────────────────────────
+# Every SG_CHECK_MIN minutes, pulls GCT's SeatGeek listings (read-only) and emails
+# SG_ALERT_EMAIL_TO about listings SeatGeek is hiding from buyers. Gated behind
+# SG_LISTING_ALERTS_ENABLED=1 and SEATGEEK_SELLER_TOKEN. See seatgeek_listings.py.
+SG_ALERT = os.path.join(HERE, "seatgeek_listings.py")
+SG_CHECK_MIN = int(os.environ.get("SG_CHECK_MIN", "15"))
+_sg_last_run = 0.0
+
+
+def maybe_run_seatgeek_check():
+    global _sg_last_run
+    if os.environ.get("SG_LISTING_ALERTS_ENABLED") != "1" or not os.environ.get("SEATGEEK_SELLER_TOKEN"):
+        return
+    if (time.time() - _sg_last_run) < SG_CHECK_MIN * 60:
+        return
+    _sg_last_run = time.time()
+    try:
+        subprocess.run([sys.executable, SG_ALERT], cwd=HERE,
+                       env={**os.environ, "SEND": "1"}, check=False, timeout=900)
+    except subprocess.TimeoutExpired:
+        print("[sg-alert] check timed out after 15 min, will try again next cycle", flush=True)
+
+
 print(f"[worker] starting — running the watcher every {LOOP_SECONDS}s "
       f"(per-site throttle governs actual fetch cadence)", flush=True)
 while True:
@@ -107,4 +130,8 @@ while True:
         maybe_run_presale_email()
     except Exception as e:
         print(f"[presale] trigger failed: {e}", flush=True)
+    try:
+        maybe_run_seatgeek_check()
+    except Exception as e:
+        print(f"[sg-alert] trigger failed: {e}", flush=True)
     time.sleep(LOOP_SECONDS)

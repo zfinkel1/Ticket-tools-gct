@@ -69,3 +69,12 @@ python watcher.py
 
 Each site has its own `state/{slug}.json` file that tracks known events.
 Committed back to the repo on change → free audit log of when each event first appeared.
+
+## SeatGeek hidden-listing alert
+
+`seatgeek_listings.py` pulls Gold Coast's listings from SeatGeek's Seller API (`GET /listings`, read-only) and emails when SeatGeek is hiding a listing from buyers. SeatGeek gives the reason on each listing, most often `no_event_match` (the event name, venue or date didn't match a SeatGeek event). Runs from `worker.py` every 15 minutes.
+
+- One email per check, new problems only. A listing must stay hidden 30 minutes before it alerts, and each one alerts once (again only if it's fixed and then breaks again). Every email attaches a CSV of all listings hidden right now.
+- If SeatGeek can't be reached 4 checks in a row, one "alert is down" email goes out.
+- Railway env: `SG_LISTING_ALERTS_ENABLED=1`, `SEATGEEK_SELLER_TOKEN`, `SG_ALERT_EMAIL_TO` (comma-separated). Optional: `SEATGEEK_CLIENT_ID` (adds SeatGeek's name for the event to unmatched listings), `SG_GRACE_MIN`, `SG_CHECK_MIN`.
+- Test locally: `py seatgeek_listings.py` is a dry run (writes `_sg-listing-alert-preview.html` + `.csv`, sends nothing, saves no state).

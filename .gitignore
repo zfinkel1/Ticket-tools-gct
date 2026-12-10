@@ -4,3 +4,5 @@ __pycache__/
 .env
 _flare_presale_cache.json
 _presale-email-preview.html
+_sg-listing-alert-preview.html
+_sg-listing-alert-preview.csv
