@@ -79,6 +79,10 @@ HINTS = {
                       "events. Check all three against the event on seatgeek.com.",
     "no_barcodes": "This event's venue ticketing is integrated with SeatGeek, so it needs "
                    "barcodes. It stays hidden until barcodes are added.",
+    # Seen live 12/11 (5 of 38): SeatGeek checked the barcodes with the venue.
+    "barcode_errors": "SeatGeek checked these barcodes with the venue and they failed. "
+                      "NOT FOUND usually means a wrong or old barcode (re-pull it). NOT ELIGIBLE or "
+                      "RESALE_INELIGIBLE means the venue or team isn't allowing these seats to be resold.",
     "unmatched": "Not matched to a SeatGeek event.",
 }
 
