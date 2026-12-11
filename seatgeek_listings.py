@@ -38,7 +38,7 @@ Env:
   SEATGEEK_CLIENT_ID      optional SeatGeek Platform client id: adds "what SeatGeek calls this
                           event" suggestions to unmatched listings
 """
-import os, sys, json, csv, io, html, time, base64, urllib.request, urllib.error
+import os, re, sys, json, csv, io, html, time, base64, urllib.request, urllib.error
 from urllib.parse import urlencode, quote
 from datetime import datetime, timedelta, timezone
 
@@ -371,6 +371,43 @@ def _why_html(pairs):
     return "<br>".join(parts)
 
 
+def _clean_reason(reason):
+    """SeatGeek's reason text without its docs links (a long URL is what made
+    the old table shrink in Gmail)."""
+    s = re.sub(r"\s*See https?://\S+", "", reason or "")
+    s = re.sub(r"https?://\S+", "", s)
+    return re.sub(r"\s{2,}", " ", s).strip()
+
+
+# Reason types whose SeatGeek text is specific to the listing (which barcodes
+# failed, and how), so it's shown on that listing under the shared hint.
+DETAIL_TYPES = {"barcode_errors"}
+
+
+def _why_text(pairs):
+    """Plain-English why, as HTML. The hint when we have one, else SeatGeek's
+    own words (links removed)."""
+    parts = []
+    for t, reason in pairs:
+        text = HINTS.get(t) or _clean_reason(reason) or t
+        if text not in parts:
+            parts.append(text)
+    return "<br>".join(html.escape(p) for p in parts)
+
+
+def _detail_text(pairs):
+    parts = []
+    for t, reason in pairs:
+        if t in DETAIL_TYPES and reason:
+            d = _clean_reason(reason)
+            d = re.sub(r"^One or more verification errors were found:\s*", "", d)
+            # "***1904: 'NOT FOUND'" -> "barcode ending 1904: NOT FOUND"
+            d = re.sub(r"\*+(\w+):\s*'([^']+)'", r"barcode ending \1: \2", d)
+            if d:
+                parts.append(d)
+    return html.escape("; ".join(parts))
+
+
 def _suggest_html(sugs):
     if not sugs:
         return ""
@@ -392,31 +429,46 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
         key = (l.get("event_date") or "", l.get("event") or "", l.get("venue") or "", l.get("event_time") or "")
         by_event.setdefault(key, []).append(r)
 
-    td = 'style="padding:6px 8px;border-bottom:1px solid #eee;vertical-align:top"'
-    th = 'style="padding:6px 8px;text-align:left;background:#f4f4f4;font-weight:600"'
+    # Linear layout (founder 12/11): no tables. A wide table shrank to unreadable
+    # in Gmail when a reason carried SeatGeek's long docs link. Per event: a
+    # header, the reason ONCE when every listing shares it, then one stacked block
+    # per listing so the team can check them off one by one.
     blocks = []
     for (d, name, venue, t), rows in sorted(by_event.items()):
-        trs = []
-        for r in rows:
+        whys = [_why_text(r["pairs"]) for r in rows]
+        shared = whys[0] if len(set(whys)) == 1 else None
+        sug = next((r.get("suggest") for r in rows if r.get("suggest")), None)
+        head = (
+            f'<div style="margin:26px 0 8px;padding-top:14px;border-top:2px solid #ddd">'
+            f'<div style="font-size:17px;font-weight:bold">{html.escape(name or "(no event name)")}</div>'
+            f'<div style="font-size:14px;color:#666;margin-top:2px">{html.escape(venue or "(no venue)")} &middot; '
+            f'{html.escape(fmt_date(d))} &middot; {html.escape(fmt_time(t))} &middot; '
+            f'{len(rows)} listing{"s" if len(rows) != 1 else ""}</div>')
+        if shared:
+            head += f'<div style="font-size:14px;margin-top:8px;line-height:1.5"><b>Why it\'s hidden:</b> {shared}</div>'
+        head += (_suggest_html(sug) if sug else "") + "</div>"
+        items = []
+        for r, why in zip(rows, whys):
             l = r["listing"]
-            sec_row = html.escape(f"Sec {l.get('section') or '?'}, Row {l.get('row') or '?'}")
+            where = f"Sec {l.get('section') or '?'}, Row {l.get('row') or '?'}"
             if seats(l):
-                sec_row += html.escape(f", Seats {seats(l)}")
-            if daily and r.get("new"):
-                sec_row = '<b style="color:#c0392b">NEW</b> ' + sec_row
-            trs.append(
-                f"<tr><td {td}>{sec_row}</td>"
-                f"<td {td}>{html.escape(str(l.get('quantity') or ''))}</td>"
-                f"<td {td}>{fmt_money(l.get('cost'))}</td>"
-                f"<td {td}>{html.escape(r['id'])}</td>"
-                f"<td {td}>{_why_html(r['pairs'])}{_suggest_html(r.get('suggest'))}</td></tr>")
-        blocks.append(
-            f'<div style="margin:18px 0 6px;font-size:15px"><b>{html.escape(name or "(no event name)")}</b><br>'
-            f'<span style="color:#555">{html.escape(venue or "(no venue)")} &middot; {html.escape(fmt_date(d))} '
-            f'&middot; {html.escape(fmt_time(t))}</span></div>'
-            f'<table style="border-collapse:collapse;width:100%;font-size:13px">'
-            f"<tr><th {th}>Seats</th><th {th}>Qty</th><th {th}>Price</th><th {th}>Listing ID</th><th {th}>Why it's hidden</th></tr>"
-            + "".join(trs) + "</table>")
+                where += f", Seats {seats(l)}"
+            new = '<b style="color:#c0392b">NEW</b> ' if daily and r.get("new") else ""
+            qty = l.get("quantity")
+            facts = " &middot; ".join(x for x in [
+                f"{html.escape(str(qty))} ticket{'s' if str(qty) != '1' else ''}" if qty not in (None, "") else "",
+                fmt_money(l.get("cost")) if l.get("cost") is not None else "",
+                f"Listing ID {html.escape(r['id'])}"] if x)
+            item = (f'<div style="margin:0 0 10px;padding:10px 12px;border:1px solid #e3e3e3;border-radius:6px">'
+                    f'<div style="font-size:15px">{new}<b>{html.escape(where)}</b></div>'
+                    f'<div style="font-size:14px;color:#555;margin-top:2px">{facts}</div>')
+            if not shared:
+                item += f'<div style="font-size:14px;margin-top:6px;line-height:1.5"><b>Why:</b> {why}</div>'
+            detail = _detail_text(r["pairs"])
+            if detail:
+                item += f'<div style="font-size:13px;color:#555;margin-top:4px">SeatGeek says: {detail}</div>'
+            items.append(item + "</div>")
+        blocks.append(head + "".join(items))
 
     more = ""
     if n > len(shown):
@@ -436,8 +488,8 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
                  f"The reason comes from SeatGeek. Once a listing is fixed it shows up again on the next sync.")
         footer = (f"Checked {total_listings:,} SeatGeek listings. "
                   f"Only listings hidden for {GRACE_MIN}+ minutes are sent, and each one is sent once.")
-    body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:900px">'
-            f"<p>{html.escape(intro)}</p>{''.join(blocks)}{more}{still}"
+    body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:700px">'
+            f'<p style="font-size:15px;line-height:1.5">{html.escape(intro)}</p>{"".join(blocks)}{more}{still}'
             f'<p style="font-size:11px;color:#999;margin-top:24px">{html.escape(footer)}</p>'
             f"</body></html>")
 
