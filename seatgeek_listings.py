@@ -23,10 +23,23 @@ Emails (SG_ALERT_MODE):
   - if SeatGeek can't be reached for SG_FAIL_ALERT_AFTER checks in a row, one
     "alert is down" email goes out so a silent failure can't look like "all good"
 
+Seat-map check (daily email only, needs SEATGEEK_CLIENT_ID): a listing can be
+visible and still not match SeatGeek's seat map for the event (e.g. "FLOOR 3"
+when the map's floor sections are "GA Floor Kiss" etc). The daily email lists
+those too, under their own heading, with the closest names on the map.
+
+Stateless mode (SG_STATELESS=1, what the GitHub Actions workflow uses): one
+email per run with everything wrong right now, no state file, no grace period,
+no NEW marks. A failed SeatGeek pull is retried once after 5 minutes, then the
+"can't reach SeatGeek" email goes out and the run exits 1.
+SG_QUIET=1 (automatic on GitHub Actions) keeps listing details, counts and
+email addresses out of the log, because a public repo's Actions logs are public.
+
 Run:
   py seatgeek_listings.py                    dry run: prints + writes _sg-listing-alert-preview.html,
                                              sends nothing, saves no state, ignores the grace period
   SEND=1 py seatgeek_listings.py             real run (this is what worker.py runs)
+  SEND=1 SG_STATELESS=1 py seatgeek_listings.py   one-shot daily email (GitHub Actions)
   MOCK=pages.json py seatgeek_listings.py    use saved GET /listings responses (a JSON list of pages)
 
 Env:
@@ -35,10 +48,12 @@ Env:
   SENDGRID_API_KEY, FROM_EMAIL
   SG_GRACE_MIN            minutes a listing must stay hidden before it alerts (default 30)
   SG_FAIL_ALERT_AFTER     failed checks in a row before the "alert is down" email (default 4)
-  SEATGEEK_CLIENT_ID      optional SeatGeek Platform client id: adds "what SeatGeek calls this
-                          event" suggestions to unmatched listings
+  SEATGEEK_CLIENT_ID      SeatGeek Platform client id (free, seatgeek.com/account/develop):
+                          turns on the seat-map check and adds "what SeatGeek calls this
+                          event" suggestions to unmatched listings. Without it both are skipped.
+  SG_STATELESS, SG_QUIET  see above
 """
-import os, re, sys, json, csv, io, html, time, base64, urllib.request, urllib.error
+import os, re, sys, json, csv, io, html, time, base64, difflib, itertools, urllib.request, urllib.error
 from urllib.parse import urlencode, quote
 from datetime import datetime, timedelta, timezone
 
@@ -54,8 +69,12 @@ PLATFORM_BASE = "https://api.seatgeek.com/2"
 TOKEN = os.environ.get("SEATGEEK_SELLER_TOKEN", "").strip()
 CLIENT_ID = os.environ.get("SEATGEEK_CLIENT_ID", "").strip()
 SENDGRID_API_KEY = os.environ.get("SENDGRID_API_KEY", "")
-FROM_EMAIL = os.environ.get("FROM_EMAIL", "noreply@sportscardnetwork.ai")
+# `or`, not a get() default: GitHub passes an unset secret as an empty string.
+FROM_EMAIL = os.environ.get("FROM_EMAIL") or "noreply@sportscardnetwork.ai"
 EMAIL_TO = os.environ.get("SG_ALERT_EMAIL_TO", "")
+STATELESS = os.environ.get("SG_STATELESS") == "1"
+QUIET = os.environ.get("SG_QUIET") == "1" or os.environ.get("GITHUB_ACTIONS") == "true"
+RETRY_WAIT_SEC = 300     # stateless mode: one retry of a failed pull after this long
 GRACE_MIN = int(os.environ.get("SG_GRACE_MIN", "30"))
 # daily: one email a day at SG_DIGEST_HOUR Central with EVERY hidden listing (new ones
 # marked), or an all-clear. Checks between emails only track how long each listing
@@ -71,9 +90,11 @@ PER_PAGE = 2000          # the API maximum
 MAX_PAGES = 500          # 1M listings; a runaway cursor stops here
 MAX_ROWS_IN_EMAIL = 150  # the rest are in the CSV
 MAX_SUGGEST_LOOKUPS = 40 # Platform API lookups per run
+MAP_MAX_EVENTS = int(os.environ.get("SG_MAP_MAX_EVENTS", "1500"))  # seat maps fetched per run
+MAP_PAUSE_SEC = 0.2      # between seat-map lookups, to be polite to the free API
 
 # Plain-English fix hints for SeatGeek's reason codes. Anything not listed shows
-# SeatGeek's own reason text.
+# SeatGeek's own reason text. not_on_map / row_not_on_map are ours (seat-map check).
 HINTS = {
     "no_event_match": "SeatGeek couldn't match the event name, venue or date to one of its "
                       "events. Check all three against the event on seatgeek.com.",
@@ -84,7 +105,20 @@ HINTS = {
                       "NOT FOUND usually means a wrong or old barcode (re-pull it). NOT ELIGIBLE or "
                       "RESALE_INELIGIBLE means the venue or team isn't allowing these seats to be resold.",
     "unmatched": "Not matched to a SeatGeek event.",
+    "not_on_map": "The section name doesn't match any section on SeatGeek's seat map for this "
+                  "event, so SeatGeek may not be able to show it on the map. Change the section in "
+                  "Automatiq to the name SeatGeek's map uses.",
+    "row_not_on_map": "The row isn't on SeatGeek's seat map for that section, so SeatGeek may not be "
+                      "able to show it on the map. Check the row in Automatiq.",
 }
+
+
+def log(msg, private=False):
+    """Print a log line. private lines (counts, subjects, addresses) are dropped
+    in quiet mode, because a public repo's GitHub Actions logs are public."""
+    if private and QUIET:
+        return
+    print(f"[sg-alert] {msg}", flush=True)
 
 
 # ── SeatGeek Seller API (read-only) ──────────────────────────────────────────
@@ -168,7 +202,7 @@ def fetch_all_listings(getter=None):
     else:
         raise RuntimeError(f"stopped after {MAX_PAGES} pages; page cursor may be looping")
     if isinstance(total, int) and total != len(out):
-        print(f"[sg-alert] note: API total {total}, pulled {len(out)}", flush=True)
+        log(f"note: API total {total}, pulled {len(out)}", private=True)
     return out
 
 
@@ -191,7 +225,7 @@ def _platform_events(params):
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "gct-listing-alert/1.0"}), timeout=20) as r:
             evs = json.loads(r.read().decode("utf-8")).get("events") or []
     except Exception as e:
-        print(f"[sg-alert] suggestion lookup failed: {e}", flush=True)
+        log(f"suggestion lookup failed: {e}", private=True)
         evs = []
     _suggest_cache[key] = evs
     return evs
@@ -228,6 +262,253 @@ def suggest(listing):
             "url": e.get("url") or "",
         })
     return out
+
+
+# ── Seat-map check (needs SEATGEEK_CLIENT_ID) ────────────────────────────────
+# SeatGeek's free Platform API returns every section on an event's seat map and
+# its rows: GET /2/events/section_info/{event_id} -> {"sections": {"108": ["1",..]}}.
+# Map names are slugs ("orchestra-left", "305-club", "ring-of-honor-402") and
+# SeatGeek maps broker names onto them itself, so matching here is deliberately
+# LOOSE: abbreviations (ORCH-L, MEZZLC, LOMEZZ), numbered sections with extra
+# words on the map (305 -> 305-club, 405L -> 405-left), sponsor words (BMO HARRIS
+# CLUB -> harris-club), broker shorthand (MNFL4L -> Main Floor 4 L, C243 -> Club 243)
+# and small typos all count as on the map. Only names that match nothing are
+# flagged: things like "FLOOR 3" when the map's floor is "GA Floor Kiss" etc, or
+# row 18 on a section the map shows with 17 rows. Tuned 12/11 against live data:
+# about 1% of visible listings flag, and each flag checked by hand was real.
+
+SECTION_ABBR = {
+    "orch": ["orchestra"], "orc": ["orchestra"], "mezz": ["mezzanine"], "mez": ["mezzanine"],
+    "balc": ["balcony"], "bal": ["balcony"], "lo": ["lower"], "low": ["lower"], "lwr": ["lower"],
+    "up": ["upper"], "upr": ["upper"], "upp": ["upper"], "l": ["left"], "lft": ["left"],
+    "r": ["right"], "rt": ["right"], "rgt": ["right"], "c": ["center"], "ctr": ["center"],
+    "cntr": ["center"], "centre": ["center"], "lc": ["left", "center"], "rc": ["right", "center"],
+    "cl": ["center", "left"], "cr": ["center", "right"], "flr": ["floor"], "fl": ["floor"],
+    "dc": ["dress", "circle"], "ctsds": ["courtside"], "cts": ["courtside"], "csd": ["courtside"],
+    "ste": ["suite"], "suites": ["suite"], "bx": ["box"], "boxes": ["box"], "fr": ["front"],
+    "frt": ["front"], "rr": ["rear"], "terr": ["terrace"], "pav": ["pavilion"], "res": ["reserved"],
+    "lg": ["loge"], "gen": ["general"], "adm": ["admission"],
+    # "field" and "floor" are the same seats at stadium concerts (map: Floor G, ours: FIELD G)
+    "field": ["floor"], "fld": ["floor"],
+    "first": ["1"], "second": ["2"], "third": ["3"], "fourth": ["4"], "fifth": ["5"],
+}
+SIDE_ABBR = {"l", "r", "c", "lc", "rc", "cl", "cr"}
+SECTION_NOISE = {"section", "sect", "sec", "the", "of", "and", "at"}
+_SPLIT_WORDS = set(SECTION_ABBR) | {"ga", "pit", "floor", "box", "club", "suite", "vip"}
+
+
+def _split_compound(t):
+    """'mezzlc' -> ['mezz', 'lc'], 'lomezz' -> ['lo', 'mezz'], 'pitga' -> ['pit', 'ga'];
+    only when both halves are known words, so real words ('banner') stay whole."""
+    if t in SECTION_ABBR or t.isdigit():
+        return [t]
+    for i in range(1, len(t)):
+        if t[:i] in _SPLIT_WORDS and t[i:] in _SPLIT_WORDS:
+            return [t[:i], t[i:]]
+    return [t]
+
+
+def _is_subseq(short, long):
+    it = iter(long)
+    return all(ch in it for ch in short)
+
+
+_SIDE_SUFFIX = [("lc", {"left", "center"}), ("rc", {"right", "center"}), ("lt", {"left"}),
+                ("rt", {"right"}), ("l", {"left"}), ("r", {"right"}), ("c", {"center"})]
+_SIDES = {"left", "right", "center"}
+
+
+def _abbrev_match(code, digits, map_tokens):
+    """Broker shorthand: MNFL4L -> Main Floor 4 L, WL18 -> West Loge 18,
+    C243 -> Club 243, PREM -> Premium, ORCHGA -> GA Orchestra. The code's letters
+    must appear in order in the map name (any word order), starting on the same
+    letter, and its numbers must be exactly the map name's numbers. A trailing
+    L/R/C has to agree with the map's left/right/center (CORCHR is not
+    'orchestra left center')."""
+    if [t for t in map_tokens if t.isdigit()] != digits and \
+            sorted(t for t in map_tokens if t.isdigit()) != sorted(digits):
+        return False
+    map_sides = _SIDES & set(map_tokens)
+    if map_sides:
+        for suf, need in _SIDE_SUFFIX:
+            if code.endswith(suf) and len(code) > len(suf):
+                if not need <= map_sides:
+                    return False
+                code = code[:-len(suf)]
+                break
+    words = map_tokens[:4]
+    for perm in (itertools.permutations(words) if len(words) > 1 else [words]):
+        name = "".join(perm)
+        if name and name[0] == code[0] and _is_subseq(code, name):
+            return True
+    return False
+
+
+def section_tokens(s):
+    """A section name as comparable words: 'ORCH-L' -> ['orchestra', 'left'],
+    '405L' -> ['405', 'left'], 'UDGA02' -> ['udga', '2']."""
+    s = re.sub(r"[^a-z0-9]+", " ", str(s or "").lower())
+    s = re.sub(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", " ", s)
+    parts = []
+    for t in s.split():
+        if t not in SECTION_NOISE:
+            parts += _split_compound(t)
+    multi = len(parts) > 1
+    out = []
+    for t in parts:
+        if t.isdigit():
+            out.append(str(int(t)))
+        elif t in SECTION_ABBR and (multi or t not in SIDE_ABBR):
+            out += SECTION_ABBR[t]  # a lone "C" is section C, not "center"
+        else:
+            out.append(t)
+    return " ".join(out).replace("general admission", "ga").split()
+
+
+def _required(toks):
+    return {t for t in toks if not (len(t) == 1 and t.isalpha())}  # lone letters are optional
+
+
+def _strong_words(toks):
+    return {t for t in toks if not t.isdigit() and (len(t) >= 3 or t == "ga")
+            and t not in ("left", "right", "center")}
+
+
+def section_match(section, map_sections):
+    """map_sections: [(slug, tokens)]. Returns ('exact', slug), ('loose', slug),
+    or (None, [up to 3 closest slugs]) when nothing on the map matches."""
+    st = section_tokens(section)
+    if not st or not map_sections:
+        return "loose", None
+    vocab = {t for _, mt in map_sections for t in mt}
+    st = [t if (t in vocab or len(t) < 5 or t.isdigit())
+          else (difflib.get_close_matches(t, vocab, 1, 0.85) or [t])[0] for t in st]  # MEZZANINI
+    S = set(st)
+    for slug, mt in map_sections:
+        if "".join(st) == "".join(mt) or S == set(mt):
+            return "exact", slug
+    if len(st) == 1 and len(st[0]) == 1 and st[0].isalpha():
+        for slug, mt in map_sections:  # floor letters: A -> floor-a, SEC C -> floor-c-1
+            parts = str(slug).lower().split("-")  # raw slug: in tokens 'floor-c' reads 'floor center'
+            if len(parts) >= 2 and parts[0] in ("floor", "field", "pit", "ga") and parts[1] == st[0]:
+                return "loose", slug
+    req = _required(st)
+    for slug, mt in map_sections:      # ours is inside a map name: 305 -> 305-club
+        if req and req <= set(mt):
+            return "loose", slug
+    for slug, mt in map_sections:      # a map name is inside ours: BMO HARRIS CLUB -> harris-club, 10-L -> 10
+        M = _required(mt)
+        if M and (_strong_words(M) or any(t.isdigit() for t in M)) and M <= S:
+            return "loose", slug
+    # Broker shorthand (MNFL4L, WL18, C243, PREM, ORCHGA). Built from the raw name,
+    # so 'MNFL4L' is 'mnfl4l', not the tokens above.
+    raw = re.sub(r"[^a-z0-9]", "", str(section or "").lower())
+    raw = re.sub(r"^(section|sect|sec)", "", raw)
+    letters = re.sub(r"\d", "", raw)
+    digits = [str(int(d)) for d in re.findall(r"\d+", raw)]
+    if len(raw) >= 3 and letters and (len(letters) >= 2 or digits):  # C243 yes, lone "A" no
+        code = re.sub(r"(?<=\D)0+(?=\d)|^0+(?=\d)", "", raw)
+        for slug, mt in map_sections:
+            if _abbrev_match(code, digits, mt):
+                return "loose", slug
+    names = {"".join(mt): slug for slug, mt in map_sections}
+    return None, [names[n] for n in difflib.get_close_matches("".join(st), list(names), 3, 0.5)]
+
+
+def _norm_row(r):
+    r = str(r or "").strip().lower()
+    return str(int(r)) if r.isdigit() else r
+
+
+def _row_range(rows):
+    digits = sorted(int(r) for r in rows if r.isdigit())
+    if len(digits) > len(rows) / 2:
+        return f"{digits[0]} to {digits[-1]}"
+    letters = sorted((r for r in rows if not r.isdigit()), key=lambda r: (len(r), r))
+    return f"{letters[0].upper()} to {letters[-1].upper()}"
+
+
+def map_name(slug):
+    """'ga-floor-kiss' -> 'GA Floor Kiss', 'level-i-suite-12' -> 'Level I Suite 12'."""
+    up = {"ga", "ada", "sro", "wc", "vip", "i", "ii", "iii", "iv"}
+    return " ".join(w.upper() if w in up else w.capitalize() for w in str(slug).split("-") if w)
+
+
+_map_cache = {}
+
+
+def _section_info(event_id):
+    """{section: [rows]} for the event's seat map, or None (no map / lookup failed)."""
+    if event_id in _map_cache:
+        return _map_cache[event_id]
+    url = f"{PLATFORM_BASE}/events/section_info/{int(event_id)}?{urlencode({'client_id': CLIENT_ID})}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "gct-listing-alert/1.0"})
+    secs = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                secs = json.loads(r.read().decode("utf-8")).get("sections") or None
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 429 or e.code >= 500:
+                time.sleep(5 * 2 ** attempt)
+                continue
+            break  # 404 = SeatGeek has no map for this event; 401/403 = bad client id
+        except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError):
+            time.sleep(5 * 2 ** attempt)
+    _map_cache[event_id] = secs
+    time.sleep(MAP_PAUSE_SEC)
+    return secs
+
+
+def _map_row(l, kind, note):
+    return {"id": listing_id(l), "listing": l, "pairs": [(kind, "")], "aged": True,
+            "since_central": "", "map_note": note}
+
+
+def map_check(listings, today):
+    """Visible listings whose section (or row) isn't on SeatGeek's seat map.
+    Returns (rows, stats). Skipped without SEATGEEK_CLIENT_ID."""
+    stats = {"skipped": not CLIENT_ID, "events": 0, "mapped": 0, "no_map": 0, "flagged": 0}
+    if not CLIENT_ID:
+        return [], stats
+    by_event = {}
+    for l in listings:
+        if problem_of(l) or is_past(l, today) or not str(l.get("section") or "").strip():
+            continue
+        if "parking" in (str(l.get("event") or "") + " " + str(l.get("venue") or "")).lower():
+            continue  # parking passes have lots, not a seat map
+        by_event.setdefault(l.get("event_id"), []).append(l)
+    rows = []
+    for eid in sorted(by_event, key=str)[:MAP_MAX_EVENTS]:
+        stats["events"] += 1
+        secs = _section_info(eid)
+        if not secs:
+            stats["no_map"] += 1
+            continue
+        stats["mapped"] += 1
+        mp = [(k, section_tokens(k)) for k in secs]
+        for l in by_event[eid]:
+            kind, x = section_match(l.get("section"), mp)
+            if kind is None:
+                note = ("Closest on SeatGeek's map: " + ", ".join(map_name(s) for s in x)) if x \
+                    else "Nothing on SeatGeek's map for this event looks close."
+                rows.append(_map_row(l, "not_on_map", note))
+            elif kind == "exact":
+                mrows = [_norm_row(r) for r in (secs.get(x) or []) if str(r).strip()]
+                r = _norm_row(l.get("row"))
+                if mrows and r and r not in set(mrows):
+                    digit_map = sum(1 for z in mrows if z.isdigit()) > len(mrows) / 2
+                    if r.isdigit() == digit_map:  # "A" vs a numbered map is a naming style, skip it
+                        rows.append(_map_row(l, "row_not_on_map",
+                                             f"Row {l.get('row')} isn't on SeatGeek's map for section "
+                                             f"{l.get('section')} (the map shows rows {_row_range(mrows)})."))
+    if len(by_event) > MAP_MAX_EVENTS:
+        log(f"seat-map check stopped at {MAP_MAX_EVENTS} events", private=True)
+    stats["flagged"] = len(rows)
+    log(f"seat maps: {stats['mapped']} of {stats['events']} events, {len(rows)} listing(s) off the map",
+        private=True)
+    return rows, stats
 
 
 # ── Classifying listings ─────────────────────────────────────────────────────
@@ -355,7 +636,7 @@ def build_csv(rows):
                     l.get("quantity") or "", l.get("cost") if l.get("cost") is not None else "",
                     r["id"], l.get("sg_listing_id") or "", l.get("event_id") or "",
                     "; ".join(t for t, _ in r["pairs"]),
-                    "; ".join(reason for _, reason in r["pairs"] if reason),
+                    "; ".join(reason for _, reason in r["pairs"] if reason) or r.get("map_note") or "",
                     r["since_central"]])
     return buf.getvalue()
 
@@ -419,20 +700,16 @@ def _suggest_html(sugs):
     return ('<div style="margin-top:4px;color:#555">SeatGeek has: ' + "; ".join(items) + "</div>")
 
 
-def build_email(new_rows, still_hidden, total_listings, daily=False):
-    n = len(new_rows)
-    n_new = sum(1 for r in new_rows if r.get("new"))
-    shown = new_rows[:MAX_ROWS_IN_EMAIL]
+def _event_blocks(rows_in, mark_new, why_label):
+    """Linear layout (founder 12/11): no tables. A wide table shrank to unreadable
+    in Gmail when a reason carried SeatGeek's long docs link. Per event: a
+    header, the reason ONCE when every listing shares it, then one stacked block
+    per listing so the team can check them off one by one."""
     by_event = {}
-    for r in shown:
+    for r in rows_in:
         l = r["listing"]
         key = (l.get("event_date") or "", l.get("event") or "", l.get("venue") or "", l.get("event_time") or "")
         by_event.setdefault(key, []).append(r)
-
-    # Linear layout (founder 12/11): no tables. A wide table shrank to unreadable
-    # in Gmail when a reason carried SeatGeek's long docs link. Per event: a
-    # header, the reason ONCE when every listing shares it, then one stacked block
-    # per listing so the team can check them off one by one.
     blocks = []
     for (d, name, venue, t), rows in sorted(by_event.items()):
         whys = [_why_text(r["pairs"]) for r in rows]
@@ -445,7 +722,7 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
             f'{html.escape(fmt_date(d))} &middot; {html.escape(fmt_time(t))} &middot; '
             f'{len(rows)} listing{"s" if len(rows) != 1 else ""}</div>')
         if shared:
-            head += f'<div style="font-size:14px;margin-top:8px;line-height:1.5"><b>Why it\'s hidden:</b> {shared}</div>'
+            head += f'<div style="font-size:14px;margin-top:8px;line-height:1.5"><b>{why_label}:</b> {shared}</div>'
         head += (_suggest_html(sug) if sug else "") + "</div>"
         items = []
         for r, why in zip(rows, whys):
@@ -453,7 +730,7 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
             where = f"Sec {l.get('section') or '?'}, Row {l.get('row') or '?'}"
             if seats(l):
                 where += f", Seats {seats(l)}"
-            new = '<b style="color:#c0392b">NEW</b> ' if daily and r.get("new") else ""
+            new = '<b style="color:#c0392b">NEW</b> ' if mark_new and r.get("new") else ""
             qty = l.get("quantity")
             facts = " &middot; ".join(x for x in [
                 f"{html.escape(str(qty))} ticket{'s' if str(qty) != '1' else ''}" if qty not in (None, "") else "",
@@ -467,8 +744,25 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
             detail = _detail_text(r["pairs"])
             if detail:
                 item += f'<div style="font-size:13px;color:#555;margin-top:4px">SeatGeek says: {detail}</div>'
+            if r.get("map_note"):
+                item += f'<div style="font-size:13px;color:#555;margin-top:4px">{html.escape(r["map_note"])}</div>'
             items.append(item + "</div>")
         blocks.append(head + "".join(items))
+    return blocks
+
+
+def _h2(text):
+    return f'<div style="font-size:19px;font-weight:bold;margin:30px 0 4px">{html.escape(text)}</div>'
+
+
+def build_email(new_rows, still_hidden, total_listings, daily=False, map_rows=None, track_new=True,
+                map_stats=None):
+    map_rows = map_rows or []
+    n, m = len(new_rows), len(map_rows)
+    n_new = sum(1 for r in new_rows if r.get("new"))
+    shown = new_rows[:MAX_ROWS_IN_EMAIL]
+    mshown = map_rows[:MAX_ROWS_IN_EMAIL]
+    blocks = _event_blocks(shown, daily and track_new, "Why it's hidden")
 
     more = ""
     if n > len(shown):
@@ -477,31 +771,60 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
     if still_hidden and not daily:
         still = (f'<p style="color:#555">{still_hidden} listing{"s" if still_hidden != 1 else ""} from earlier '
                  f'alerts {"are" if still_hidden != 1 else "is"} still hidden. The attached CSV has every hidden listing.</p>')
+    mapped = (map_stats or {}).get("mapped") or 0
+    map_part = f" and the seat maps for {mapped:,} events" if mapped else ""
     if daily:
-        intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from buyers "
-                 f"right now ({n_new} new since the last email). The reason comes from SeatGeek. "
-                 f"Fix each one in Automatiq. Once SeatGeek gets the change and accepts it, the listing is "
-                 f"live for buyers and drops off this email.")
-        footer = (f"Checked {total_listings:,} SeatGeek listings. Listings hidden for less than "
-                  f"{GRACE_MIN} minutes wait for the next email.")
+        if n:
+            since = f" ({n_new} new since the last email)" if track_new else ""
+            intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from "
+                     f"buyers right now{since}. The reason comes from SeatGeek. "
+                     f"Fix each one in Automatiq. Once SeatGeek gets the change and accepts it, the listing is "
+                     f"live for buyers and drops off this email.")
+        else:
+            intro = "Nothing is hidden from buyers today."
+        if track_new:
+            footer = (f"Checked {total_listings:,} SeatGeek listings{map_part}. Listings hidden for less than "
+                      f"{GRACE_MIN} minutes wait for the next email.")
+        else:
+            footer = f"Checked {total_listings:,} SeatGeek listings{map_part}."
     else:
         intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from buyers. "
                  f"The reason comes from SeatGeek. Fix each one in Automatiq. Once SeatGeek gets the change "
                  f"and accepts it, the listing is live for buyers.")
         footer = (f"Checked {total_listings:,} SeatGeek listings. "
                   f"Only listings hidden for {GRACE_MIN}+ minutes are sent, and each one is sent once.")
+
+    main = f'<p style="font-size:15px;line-height:1.5">{html.escape(intro)}</p>{"".join(blocks)}{more}{still}'
+    if m:
+        # Two kinds of problem in one email: give each its own heading.
+        if n:
+            main = _h2(f"Hidden from buyers ({n})") + main
+        mmore = (f'<p style="color:#555">And {m - len(mshown)} more in the attached CSV.</p>'
+                 if m > len(mshown) else "")
+        main += (_h2(f"Live, but not on the seat map ({m})") +
+                 '<p style="font-size:15px;line-height:1.5">' + html.escape(
+                     f"{'These are' if m != 1 else 'This one is'} visible on SeatGeek, but the section or row "
+                     f"doesn't match SeatGeek's seat map for the event, so buyers browsing the map may not see "
+                     f"{'them' if m != 1 else 'it'}. Change the section or row in Automatiq to the name on "
+                     f"SeatGeek's map.") + "</p>" +
+                 "".join(_event_blocks(mshown, False, "Why it's flagged")) + mmore)
     body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:700px">'
-            f'<p style="font-size:15px;line-height:1.5">{html.escape(intro)}</p>{"".join(blocks)}{more}{still}'
-            f'<p style="font-size:11px;color:#999;margin-top:24px">{html.escape(footer)}</p>'
+            f'{main}<p style="font-size:11px;color:#999;margin-top:24px">{html.escape(footer)}</p>'
             f"</body></html>")
 
     if daily:
-        if n == 1:
+        if n and m:
+            subject = f"SeatGeek daily: {n} hidden, {m} not on the seat map"
+        elif m:
+            subject = f"SeatGeek daily: {m} listing{'s' if m != 1 else ''} not on the seat map"
+        elif n == 1:
             l = new_rows[0]["listing"]
             subject = (f"SeatGeek daily: 1 listing not showing ({l.get('event') or 'unknown event'}, "
                        f"{fmt_date(l.get('event_date'))})")
-        else:
+        elif track_new:
             subject = f"SeatGeek daily: {n} listings not showing ({n_new} new)"
+        else:
+            subject = f"SeatGeek daily: {n} listings not showing"
         return subject, body
     if n == 1:
         l = new_rows[0]["listing"]
@@ -512,46 +835,63 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
     return subject, body
 
 
-def all_clear_email(total_listings):
+def all_clear_email(total_listings, map_checked=False):
     subject = f"SeatGeek daily: all {total_listings:,} listings showing"
+    maps = " and match SeatGeek's seat maps" if map_checked else ""
     body = ('<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222">'
-            f"<p>All {total_listings:,} Gold Coast listings on SeatGeek are visible to buyers. "
+            f"<p>All {total_listings:,} Gold Coast listings on SeatGeek are visible to buyers{maps}. "
             "Nothing to fix today.</p></body></html>")
     return subject, body
 
 
 def failure_email(err, count):
     subject = "SeatGeek listing alert can't reach SeatGeek"
+    times = f"has failed {count} times in a row" if count > 1 else "failed today"
+    once = (" You'll get this email once per outage." if count > 1
+            else " It tries again with tomorrow's check.")
     body = ('<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222">'
-            f"<p>The hidden-listing check has failed {count} times in a row, so it can't tell you about "
+            f"<p>The SeatGeek listing check {times}, so it can't tell you about "
             f"hidden listings right now.</p><p>Last error: <code>{html.escape(str(err)[:500])}</code></p>"
             "<p>If this says 401 or 403, the SeatGeek seller token was changed or revoked and needs to be "
-            "replaced on Railway (SEATGEEK_SELLER_TOKEN). You'll get this email once per outage.</p>"
-            "</body></html>")
+            "replaced (the SEATGEEK_SELLER_TOKEN secret on GitHub, or on Railway if the worker runs it)."
+            f"{once}</p></body></html>")
     return subject, body
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
-def run(send=False, now=None, getter=None, sender=None, state=None, persist=True):
-    """One check. Returns a summary dict. `send=False` is a dry run."""
+def run(send=False, now=None, getter=None, sender=None, state=None, persist=True, stateless=None,
+        final_attempt=True):
+    """One check. Returns a summary dict. `send=False` is a dry run.
+    stateless (default SG_STATELESS): no state, no grace, the email goes every run;
+    a failed pull sends the "can't reach SeatGeek" email only on the final attempt."""
+    stateless = STATELESS if stateless is None else stateless
     now = now or datetime.now(timezone.utc)
     sender = sender or send_email
     today = now.astimezone(CENTRAL).date()
-    st = state if state is not None else (load_state() if send else {"hidden": {}, "fail_count": 0, "fail_alerted": False})
+    fresh = {"hidden": {}, "fail_count": 0, "fail_alerted": False}
+    st = state if state is not None else (load_state() if send and not stateless else fresh)
+    if stateless:
+        persist = False
 
     try:
         listings = fetch_all_listings(getter)
     except Exception as e:
-        print(f"[sg-alert] check failed: {e}", flush=True)
-        if send:
+        log(f"check failed: {e}")
+        if send and stateless:
+            if final_attempt:
+                try:
+                    sender(*failure_email(e, 1))
+                except Exception as se:
+                    log(f"could not send the failure email: {se}")
+        elif send:
             st["fail_count"] = int(st.get("fail_count") or 0) + 1
             if st["fail_count"] >= FAIL_ALERT_AFTER and not st.get("fail_alerted"):
                 try:
                     sender(*failure_email(e, st["fail_count"]))
                     st["fail_alerted"] = True
                 except Exception as se:
-                    print(f"[sg-alert] could not send the failure email: {se}", flush=True)
+                    log(f"could not send the failure email: {se}")
             if persist:
                 save_state(st)
         return {"ok": False, "error": str(e), "fail_count": st.get("fail_count", 0)}
@@ -577,13 +917,13 @@ def run(send=False, now=None, getter=None, sender=None, state=None, persist=True
     partial = last_count >= 200 and len(listings) < last_count * 0.5
     st["last_count"] = len(listings)
     if partial:
-        print(f"[sg-alert] pulled {len(listings)} vs {last_count} last time; keeping state this check", flush=True)
+        log(f"pulled {len(listings)} vs {last_count} last time; keeping state this check", private=True)
     else:
         for lid in list(hidden):
             if lid not in current:  # fixed, sold, deleted or event passed
                 del hidden[lid]
 
-    grace = timedelta(minutes=GRACE_MIN)
+    grace = timedelta(0) if stateless else timedelta(minutes=GRACE_MIN)
     rows_all, rows_new = [], []
     for lid, (l, sig, pairs) in current.items():
         h = hidden[lid]
@@ -603,19 +943,19 @@ def run(send=False, now=None, getter=None, sender=None, state=None, persist=True
 
     summary = {"ok": True, "listings": len(listings), "hidden_now": len(current),
                "new_alerts": len(rows_new), "still_hidden": still_hidden, "sent": False}
-    print(f"[sg-alert] {len(listings)} listings, {len(current)} hidden (future events), "
-          f"{len(rows_new)} new to alert, {still_hidden} already alerted", flush=True)
+    log(f"{len(listings)} listings, {len(current)} hidden (future events), "
+        f"{len(rows_new)} new to alert, {still_hidden} already alerted", private=True)
 
     daily = ALERT_MODE != "instant"
     local = now.astimezone(CENTRAL)
     today_str = local.strftime("%Y-%m-%d")
     if daily:
-        email_due = (not send) or (local.hour >= DIGEST_HOUR and st.get("last_digest") != today_str)
+        email_due = (not send) or stateless or (local.hour >= DIGEST_HOUR and st.get("last_digest") != today_str)
         to_email = [r for r in rows_all if r["aged"]] if email_due else []
         if email_due and send and not to_email and rows_all:
             email_due = False  # hidden listings still inside the grace window: never send an all-clear
         for r in to_email:
-            r["new"] = not hidden[r["id"]].get("alerted")
+            r["new"] = (not stateless) and not hidden[r["id"]].get("alerted")
     else:
         email_due = bool(rows_new)
         to_email = rows_new
@@ -625,23 +965,34 @@ def run(send=False, now=None, getter=None, sender=None, state=None, persist=True
         for r in to_email:
             if any(t in ("no_event_match", "unmatched") for t, _ in r["pairs"]):
                 r["suggest"] = suggest(r["listing"])
-        if to_email:
-            subject, body = build_email(to_email, still_hidden, len(listings), daily=daily)
+        # Seat-map check: daily email only (it's one lookup per event).
+        map_rows, map_stats = map_check(listings, today) if daily else ([], None)
+        map_rows.sort(key=sort_key)
+        summary["map_flagged"] = len(map_rows)
+        summary["map_events_checked"] = (map_stats or {}).get("mapped", 0)
+        if to_email or map_rows:
+            subject, body = build_email(to_email, still_hidden, len(listings), daily=daily, map_rows=map_rows,
+                                        track_new=not stateless, map_stats=map_stats)
         else:
-            subject, body = all_clear_email(len(listings))
-        csv_text = build_csv(rows_all) if rows_all else None
+            subject, body = all_clear_email(len(listings), map_checked=bool((map_stats or {}).get("mapped")))
+        csv_rows = rows_all + map_rows
+        csv_text = build_csv(csv_rows) if csv_rows else None
         if send:
             try:
-                sender(subject, body, csv_text, f"seatgeek-hidden-listings-{today}.csv")
+                sender(subject, body, csv_text, f"seatgeek-listings-to-fix-{today}.csv")
                 for r in to_email:
                     hidden[r["id"]]["alerted"] = now_iso
                 if daily:
                     st["last_digest"] = today_str  # latch only after a successful send
                 summary["sent"] = True
                 summary["emailed_rows"] = len(to_email)
-                print(f"[sg-alert] emailed {len(to_email)} hidden listing(s) to {', '.join(recipients())}", flush=True)
+                log(f"emailed {len(to_email)} hidden + {len(map_rows)} off-map listing(s) to "
+                    f"{', '.join(recipients())}", private=True)
             except Exception as e:
-                print(f"[sg-alert] email failed, will retry next check: {e}", flush=True)
+                log(f"email failed{'' if stateless else ', will retry next check'}: {e}")
+                if stateless:
+                    summary["ok"] = False  # nothing retries later: fail the run so it shows
+                    summary["error"] = f"email failed: {e}"
         else:
             with open(PREVIEW_FILE, "w", encoding="utf-8") as f:
                 f.write(f"<!-- Subject: {html.escape(subject)} -->\n{body}")
@@ -649,8 +1000,8 @@ def run(send=False, now=None, getter=None, sender=None, state=None, persist=True
                 with open(PREVIEW_FILE.replace(".html", ".csv"), "w", encoding="utf-8", newline="") as f:
                     f.write(csv_text)
             summary["emailed_rows"] = len(to_email)
-            print(f"[sg-alert] DRY RUN, nothing sent. Subject: {subject}", flush=True)
-            print(f"[sg-alert] preview: {PREVIEW_FILE}", flush=True)
+            log(f"DRY RUN, nothing sent. Subject: {subject}", private=True)
+            log(f"preview: {PREVIEW_FILE}", private=True)
         summary["subject"] = subject
 
     if send and persist:
@@ -662,7 +1013,15 @@ def main():
     send = os.environ.get("SEND") == "1"
     mock = os.environ.get("MOCK")
     getter = _mock_getter(mock) if mock else None
-    res = run(send=send, getter=getter)
+    if STATELESS:
+        res = run(send=send, getter=getter, stateless=True, final_attempt=False)
+        if not res.get("ok"):
+            log(f"retrying once in {RETRY_WAIT_SEC // 60} minutes")
+            time.sleep(RETRY_WAIT_SEC)
+            res = run(send=send, getter=getter, stateless=True, final_attempt=True)
+    else:
+        res = run(send=send, getter=getter)
+    log("done: " + ("email sent" if res.get("sent") else "no email sent") + ("" if res.get("ok") else " (FAILED)"))
     sys.exit(0 if res.get("ok") else 1)
 
 

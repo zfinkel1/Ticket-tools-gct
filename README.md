@@ -72,9 +72,12 @@ Committed back to the repo on change → free audit log of when each event first
 
 ## SeatGeek hidden-listing alert
 
-`seatgeek_listings.py` pulls Gold Coast's listings from SeatGeek's Seller API (`GET /listings`, read-only) and emails when SeatGeek is hiding a listing from buyers. SeatGeek gives the reason on each listing, most often `no_event_match` (the event name, venue or date didn't match a SeatGeek event). `worker.py` runs a check every hour.
+`seatgeek_listings.py` pulls Gold Coast's listings from SeatGeek's Seller API (`GET /listings`, read-only) and emails when SeatGeek is hiding a listing from buyers. SeatGeek gives the reason on each listing, most often `no_event_match` (the event name, venue or date didn't match a SeatGeek event).
 
-- One email a day at 9am Central listing every hidden listing (new ones marked NEW), or an all-clear. A listing must stay hidden 30 minutes before it's included, so brand-new listings aren't flagged before SeatGeek matches them. Every email attaches a CSV of all hidden listings. `SG_ALERT_MODE=instant` emails new problems as they're found instead.
-- If SeatGeek can't be reached 4 checks in a row, one "alert is down" email goes out.
-- Railway env: `SG_LISTING_ALERTS_ENABLED=1`, `SEATGEEK_SELLER_TOKEN`, `SG_ALERT_EMAIL_TO` (comma-separated). Optional: `SEATGEEK_CLIENT_ID` (adds SeatGeek's name for the event to unmatched listings), `SG_DIGEST_HOUR`, `SG_GRACE_MIN`, `SG_CHECK_MIN`.
+**How it runs now: GitHub Actions, not Railway.** `.github/workflows/seatgeek-daily.yml` sends one email every morning at about 9am Central (stateless: everything wrong right now, no NEW marks, nothing saved or committed). The "Run workflow" button on the Actions tab sends one immediately. Repo secrets it needs: `SEATGEEK_SELLER_TOKEN`, `SG_ALERT_EMAIL_TO` (comma-separated), `SEATGEEK_CLIENT_ID`, plus the existing `SENDGRID_API_KEY` and `FROM_EMAIL`. This repo is public, so the job logs nothing about listings, counts or addresses.
+
+- Seat-map check (needs `SEATGEEK_CLIENT_ID`, a free SeatGeek Platform client id from seatgeek.com/account/develop): visible listings whose section or row doesn't match SeatGeek's seat map for the event get their own heading in the email, with the closest names on the map. Matching is loose on purpose (ORCH-L, MNFL4L, C243, WL18, 305 vs 305-club, BMO HARRIS CLUB vs harris-club all count as on the map), so only names that match nothing are flagged (e.g. "FLOOR 3" when the map's floor sections are named "GA Floor Kiss" and so on).
+- Every email attaches a CSV of everything in it.
+- If SeatGeek can't be reached, it retries once after 5 minutes, then sends a "can't reach SeatGeek" email and the run fails (GitHub also emails the repo owner).
+- The older Railway path still works: `worker.py` runs a check every hour with state (30-minute grace, NEW marks, failure email after 4 misses in a row). Railway env: `SG_LISTING_ALERTS_ENABLED=1`, `SEATGEEK_SELLER_TOKEN`, `SG_ALERT_EMAIL_TO`; optional `SEATGEEK_CLIENT_ID`, `SG_DIGEST_HOUR`, `SG_GRACE_MIN`, `SG_CHECK_MIN`. Don't run both, or the email comes twice.
 - Test locally: `py seatgeek_listings.py` is a dry run (writes `_sg-listing-alert-preview.html` + `.csv`, sends nothing, saves no state).
