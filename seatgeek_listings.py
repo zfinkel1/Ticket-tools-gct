@@ -700,11 +700,19 @@ def _suggest_html(sugs):
     return ('<div style="margin-top:4px;color:#555">SeatGeek has: ' + "; ".join(items) + "</div>")
 
 
-def _event_blocks(rows_in, mark_new, why_label):
+# Two kinds of problem, two colors (founder 12/11: make "not on the map" way clearer).
+HIDDEN_COLOR, HIDDEN_TINT = "#c0392b", "#fdecea"   # red: buyers can't see it at all
+MAP_COLOR, MAP_TINT = "#1a5fb4", "#e8f0fb"         # blue: for sale, but off the seat map
+OK_COLOR, OK_TINT = "#1e7e34", "#e9f6ec"
+
+
+def _event_blocks(rows_in, mark_new, why_label, accent="#999999"):
     """Linear layout (founder 12/11): no tables. A wide table shrank to unreadable
     in Gmail when a reason carried SeatGeek's long docs link. Per event: a
     header, the reason ONCE when every listing shares it, then one stacked block
-    per listing so the team can check them off one by one."""
+    per listing so the team can check them off one by one. `accent` colors the
+    event rule and each listing's left edge, so you can tell which section
+    you're in while scrolling."""
     by_event = {}
     for r in rows_in:
         l = r["listing"]
@@ -716,7 +724,7 @@ def _event_blocks(rows_in, mark_new, why_label):
         shared = whys[0] if len(set(whys)) == 1 else None
         sug = next((r.get("suggest") for r in rows if r.get("suggest")), None)
         head = (
-            f'<div style="margin:26px 0 8px;padding-top:14px;border-top:2px solid #ddd">'
+            f'<div style="margin:26px 0 8px;padding-top:14px;border-top:3px solid {accent}">'
             f'<div style="font-size:17px;font-weight:bold">{html.escape(name or "(no event name)")}</div>'
             f'<div style="font-size:14px;color:#666;margin-top:2px">{html.escape(venue or "(no venue)")} &middot; '
             f'{html.escape(fmt_date(d))} &middot; {html.escape(fmt_time(t))} &middot; '
@@ -736,7 +744,8 @@ def _event_blocks(rows_in, mark_new, why_label):
                 f"{html.escape(str(qty))} ticket{'s' if str(qty) != '1' else ''}" if qty not in (None, "") else "",
                 fmt_money(l.get("cost")) if l.get("cost") is not None else "",
                 f"Listing ID {html.escape(r['id'])}"] if x)
-            item = (f'<div style="margin:0 0 10px;padding:10px 12px;border:1px solid #e3e3e3;border-radius:6px">'
+            item = (f'<div style="margin:0 0 10px;padding:10px 12px;border:1px solid #e3e3e3;'
+                    f'border-left:5px solid {accent};border-radius:6px">'
                     f'<div style="font-size:15px">{new}<b>{html.escape(where)}</b></div>'
                     f'<div style="font-size:14px;color:#555;margin-top:2px">{facts}</div>')
             if not shared:
@@ -751,8 +760,24 @@ def _event_blocks(rows_in, mark_new, why_label):
     return blocks
 
 
-def _h2(text):
-    return f'<div style="font-size:19px;font-weight:bold;margin:30px 0 4px">{html.escape(text)}</div>'
+def _banner(title, sub, color):
+    """Full-width colored bar that splits the email into its sections."""
+    return (f'<div style="background:{color};background-color:{color};color:#ffffff;border-radius:8px;'
+            f'padding:14px 18px;margin:34px 0 14px">'
+            f'<div style="font-size:21px;font-weight:bold;color:#ffffff">{html.escape(title)}</div>'
+            f'<div style="font-size:14px;margin-top:4px;color:#ffffff">{html.escape(sub)}</div></div>')
+
+
+def _note_row(text, color, tint):
+    return (f'<div style="border-left:6px solid {color};background:{tint};background-color:{tint};'
+            f'border-radius:4px;padding:10px 14px;margin:0 0 8px;font-size:16px;line-height:1.4;color:{color}">'
+            f'<b>{html.escape(text)}</b></div>')
+
+
+def _summary_row(count, label, color, tint):
+    return (f'<div style="border-left:6px solid {color};background:{tint};background-color:{tint};'
+            f'border-radius:4px;padding:10px 14px;margin:0 0 8px;font-size:16px;line-height:1.4">'
+            f'<b style="color:{color};font-size:22px">{html.escape(str(count))}</b>&nbsp; {html.escape(label)}</div>')
 
 
 def map_failed(map_stats):
@@ -773,7 +798,7 @@ def build_email(new_rows, still_hidden, total_listings, daily=False, map_rows=No
     n_new = sum(1 for r in new_rows if r.get("new"))
     shown = new_rows[:MAX_ROWS_IN_EMAIL]
     mshown = map_rows[:MAX_ROWS_IN_EMAIL]
-    blocks = _event_blocks(shown, daily and track_new, "Why it's hidden")
+    blocks = _event_blocks(shown, daily and track_new, "Why it's hidden", HIDDEN_COLOR)
 
     more = ""
     if n > len(shown):
@@ -806,19 +831,28 @@ def build_email(new_rows, still_hidden, total_listings, daily=False, map_rows=No
                   f"Only listings hidden for {GRACE_MIN}+ minutes are sent, and each one is sent once.")
 
     main = f'<p style="font-size:15px;line-height:1.5">{html.escape(intro)}</p>{"".join(blocks)}{more}{still}'
+    if daily and n:
+        main = _banner(f"Hidden from buyers ({n})", "Not showing on SeatGeek at all. Fix these first.",
+                       HIDDEN_COLOR) + main
+    elif daily and m:
+        main = _note_row("Nothing is hidden from buyers today.", OK_COLOR, OK_TINT)
     if m:
-        # Two kinds of problem in one email: give each its own heading.
+        # Two kinds of problem in one email: a summary up top, then a colored bar per section.
         if n:
-            main = _h2(f"Hidden from buyers ({n})") + main
+            main = (_summary_row(n, "hidden from buyers. Not on SeatGeek at all, fix these first.",
+                                 HIDDEN_COLOR, HIDDEN_TINT) +
+                    _summary_row(m, "for sale, but not on the seat map. Buyers using the map may miss them.",
+                                 MAP_COLOR, MAP_TINT) + main)
         mmore = (f'<p style="color:#555">And {m - len(mshown)} more in the attached CSV.</p>'
                  if m > len(mshown) else "")
-        main += (_h2(f"Live, but not on the seat map ({m})") +
+        main += (_banner(f"Live, but not on the seat map ({m})",
+                         "For sale on SeatGeek, but the section or row doesn't match SeatGeek's seat map.",
+                         MAP_COLOR) +
                  '<p style="font-size:15px;line-height:1.5">' + html.escape(
-                     f"{'These are' if m != 1 else 'This one is'} visible on SeatGeek, but the section or row "
-                     f"doesn't match SeatGeek's seat map for the event, so buyers browsing the map may not see "
-                     f"{'them' if m != 1 else 'it'}. Change the section or row in Automatiq to the name on "
-                     f"SeatGeek's map.") + "</p>" +
-                 "".join(_event_blocks(mshown, False, "Why it's flagged")) + mmore)
+                     f"Buyers browsing the map may not see {'these' if m != 1 else 'this one'}. Change the section "
+                     f"or row in Automatiq to the name on SeatGeek's map. Each listing shows the closest names "
+                     f"on the map.") + "</p>" +
+                 "".join(_event_blocks(mshown, False, "Why it's flagged", MAP_COLOR)) + mmore)
     if map_failed(map_stats):
         main += MAP_FAILED_HTML
     body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:700px">'
