@@ -480,12 +480,14 @@ def build_email(new_rows, still_hidden, total_listings, daily=False):
     if daily:
         intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from buyers "
                  f"right now ({n_new} new since the last email). The reason comes from SeatGeek. "
-                 f"Once a listing is fixed it shows up again on the next sync.")
+                 f"Fix each one in Automatiq. Once SeatGeek gets the change and accepts it, the listing is "
+                 f"live for buyers and drops off this email.")
         footer = (f"Checked {total_listings:,} SeatGeek listings. Listings hidden for less than "
                   f"{GRACE_MIN} minutes wait for the next email.")
     else:
         intro = (f"{n} listing{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} on SeatGeek but hidden from buyers. "
-                 f"The reason comes from SeatGeek. Once a listing is fixed it shows up again on the next sync.")
+                 f"The reason comes from SeatGeek. Fix each one in Automatiq. Once SeatGeek gets the change "
+                 f"and accepts it, the listing is live for buyers.")
         footer = (f"Checked {total_listings:,} SeatGeek listings. "
                   f"Only listings hidden for {GRACE_MIN}+ minutes are sent, and each one is sent once.")
     body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:700px">'
