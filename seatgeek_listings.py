@@ -755,6 +755,17 @@ def _h2(text):
     return f'<div style="font-size:19px;font-weight:bold;margin:30px 0 4px">{html.escape(text)}</div>'
 
 
+def map_failed(map_stats):
+    """The seat-map check was on but got no maps at all (client id blocked, API down)."""
+    s = map_stats or {}
+    return bool(not s.get("skipped") and s.get("events") and not s.get("mapped"))
+
+
+MAP_FAILED_HTML = ('<p style="font-size:14px;color:#c0392b;line-height:1.5">The seat map check didn\'t run today: '
+                   "SeatGeek's seat map service didn't answer. If this keeps happening, the SeatGeek client ID "
+                   "needs replacing.</p>")
+
+
 def build_email(new_rows, still_hidden, total_listings, daily=False, map_rows=None, track_new=True,
                 map_stats=None):
     map_rows = map_rows or []
@@ -808,6 +819,8 @@ def build_email(new_rows, still_hidden, total_listings, daily=False, map_rows=No
                      f"{'them' if m != 1 else 'it'}. Change the section or row in Automatiq to the name on "
                      f"SeatGeek's map.") + "</p>" +
                  "".join(_event_blocks(mshown, False, "Why it's flagged")) + mmore)
+    if map_failed(map_stats):
+        main += MAP_FAILED_HTML
     body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:700px">'
             f'{main}<p style="font-size:11px;color:#999;margin-top:24px">{html.escape(footer)}</p>'
             f"</body></html>")
@@ -835,12 +848,13 @@ def build_email(new_rows, still_hidden, total_listings, daily=False, map_rows=No
     return subject, body
 
 
-def all_clear_email(total_listings, map_checked=False):
+def all_clear_email(total_listings, map_checked=False, map_stats=None):
     subject = f"SeatGeek daily: all {total_listings:,} listings showing"
     maps = " and match SeatGeek's seat maps" if map_checked else ""
     body = ('<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222">'
             f"<p>All {total_listings:,} Gold Coast listings on SeatGeek are visible to buyers{maps}. "
-            "Nothing to fix today.</p></body></html>")
+            "Nothing to fix today.</p>" + (MAP_FAILED_HTML if map_failed(map_stats) else "") +
+            "</body></html>")
     return subject, body
 
 
@@ -974,7 +988,8 @@ def run(send=False, now=None, getter=None, sender=None, state=None, persist=True
             subject, body = build_email(to_email, still_hidden, len(listings), daily=daily, map_rows=map_rows,
                                         track_new=not stateless, map_stats=map_stats)
         else:
-            subject, body = all_clear_email(len(listings), map_checked=bool((map_stats or {}).get("mapped")))
+            subject, body = all_clear_email(len(listings), map_checked=bool((map_stats or {}).get("mapped")),
+                                            map_stats=map_stats)
         csv_rows = rows_all + map_rows
         csv_text = build_csv(csv_rows) if csv_rows else None
         if send:
