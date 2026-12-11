@@ -20,7 +20,7 @@ on:
   workflow_dispatch:  # "Run workflow" button sends one right away
 
 permissions:
-  contents: read
+  contents: write  # only for the keepalive commit at the end
 
 concurrency:
   group: seatgeek-daily
@@ -72,3 +72,18 @@ jobs:
           SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
           FROM_EMAIL: ${{ secrets.FROM_EMAIL }}
         run: python seatgeek_listings.py
+
+      # GitHub turns off scheduled workflows in a public repo after 60 days with
+      # no commits (this repo went quiet from July to December). An empty commit
+      # every ~50 days keeps the daily email running. No data in it.
+      - name: Keep the schedule alive
+        if: always() && steps.gate.outputs.go == '1'
+        run: |
+          last=$(git log -1 --format=%ct)
+          days=$(( ($(date +%s) - last) / 86400 ))
+          if [ "$days" -ge 50 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "keepalive: SeatGeek daily email schedule"
+            git push
+          fi
