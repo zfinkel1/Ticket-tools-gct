@@ -80,7 +80,14 @@ EMAIL_TO = os.environ.get("SG_ALERT_EMAIL_TO", "")
 STATELESS = os.environ.get("SG_STATELESS") == "1"
 # Sample run: the subject says [SAMPLE] and no team address gets it (see recipients()).
 SAMPLE = os.environ.get("SG_SAMPLE") == "1"
-TEAM_DOMAIN = "goldcoasttickets.com"
+SAMPLE_TO = os.environ.get("SG_SAMPLE_TO", "")
+TEAM_DOMAINS = ("goldcoasttickets.com", "lftcorp.com")
+# Which company's SeatGeek account this run checks (one run per company; the
+# workflow runs Gold Coast, then LFT). Gold Coast keeps its original names.
+DEFAULT_COMPANY = "Gold Coast"
+COMPANY = (os.environ.get("SG_COMPANY") or DEFAULT_COMPANY).strip()
+SENDER_NAME = "GoldCoast SeatGeek Alert" if COMPANY == DEFAULT_COMPANY else f"{COMPANY} SeatGeek Alert"
+TOKEN_SECRET = os.environ.get("SG_TOKEN_SECRET") or "SEATGEEK_SELLER_TOKEN"
 QUIET = os.environ.get("SG_QUIET") == "1" or os.environ.get("GITHUB_ACTIONS") == "true"
 RETRY_WAIT_SEC = 300     # stateless mode: one retry of a failed pull after this long
 GRACE_MIN = int(os.environ.get("SG_GRACE_MIN", "30"))
@@ -599,14 +606,22 @@ def save_state(s):
 
 # ── Email ────────────────────────────────────────────────────────────────────
 
+def _is_team(address):
+    a = address.lower()
+    return any(a.endswith("@" + d) for d in TEAM_DOMAINS)
+
+
 def recipients():
     """SG_ALERT_EMAIL_TO, split. A sample run (SG_SAMPLE=1, a push to a sample/
-    branch) drops every team address, so a test email can only reach a
-    personal inbox, never the team."""
-    to = [e.strip() for e in EMAIL_TO.split(",") if e.strip()]
+    branch) goes to ONE address only: the first non-team address of
+    SG_SAMPLE_TO (the workflow passes the Gold Coast list, which starts with the
+    founder's own inbox), else of SG_ALERT_EMAIL_TO. Team addresses
+    (goldcoasttickets.com, lftcorp.com) never get a sample."""
     if SAMPLE:
-        to = [e for e in to if not e.lower().endswith("@" + TEAM_DOMAIN)]
-    return to
+        pool = [e.strip() for e in (SAMPLE_TO or EMAIL_TO).split(",") if e.strip()]
+        personal = [e for e in pool if not _is_team(e)]
+        return personal[:1]
+    return [e.strip() for e in EMAIL_TO.split(",") if e.strip()]
 
 
 def send_email(subject, html_body, csv_text=None, csv_name=None):
@@ -614,11 +629,13 @@ def send_email(subject, html_body, csv_text=None, csv_name=None):
     if not (SENDGRID_API_KEY and to):
         raise RuntimeError("SENDGRID_API_KEY and SG_ALERT_EMAIL_TO must be set to send"
                            + (" (a sample run skips team addresses)." if SAMPLE else "."))
+    if COMPANY != DEFAULT_COMPANY:
+        subject = f"{COMPANY} {subject}"
     if SAMPLE:
         subject = "[SAMPLE] " + subject
     payload = {
         "personalizations": [{"to": [{"email": e} for e in to]}],
-        "from": {"email": FROM_EMAIL, "name": "GoldCoast SeatGeek Alert"},
+        "from": {"email": FROM_EMAIL, "name": SENDER_NAME},
         "subject": subject,
         "content": [{"type": "text/html", "value": html_body}],
         "categories": ["seatgeek-listing-alert"],
@@ -725,7 +742,8 @@ BARCODE_COLOR, BARCODE_TINT = "#a14d00", "#fdf0e3" # orange: hidden until the ba
 OTHER_COLOR, OTHER_TINT = "#555555", "#f1f1f1"     # gray: any other reason SeatGeek sends
 OK_COLOR, OK_TINT = "#1e7e34", "#e9f6ec"
 
-EVENT_TYPES = {"no_event_match", "unmatched"}
+# no_event_key_hash: seen live 12/14 on LFT, "Listing has not been matched to an event yet".
+EVENT_TYPES = {"no_event_match", "unmatched", "no_event_key_hash"}
 BARCODE_TYPES = {"no_barcodes", "barcode_errors"}
 
 
@@ -1031,7 +1049,7 @@ def all_clear_email(total_listings, map_checked=False, map_stats=None):
     subject = f"SeatGeek daily: all {total_listings:,} listings showing"
     maps = " and match SeatGeek's seat maps" if map_checked else ""
     body = ('<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222">'
-            f"<p>All {total_listings:,} Gold Coast listings on SeatGeek are visible to buyers{maps}. "
+            f"<p>All {total_listings:,} {html.escape(COMPANY)} listings on SeatGeek are visible to buyers{maps}. "
             "Nothing to fix today.</p>" + (MAP_FAILED_HTML if map_failed(map_stats) else "") +
             "</body></html>")
     return subject, body
@@ -1046,7 +1064,7 @@ def failure_email(err, count):
             f"<p>The SeatGeek listing check {times}, so it can't tell you about "
             f"hidden listings right now.</p><p>Last error: <code>{html.escape(str(err)[:500])}</code></p>"
             "<p>If this says 401 or 403, the SeatGeek seller token was changed or revoked and needs to be "
-            "replaced (the SEATGEEK_SELLER_TOKEN secret on GitHub, or on Railway if the worker runs it)."
+            f"replaced (the {TOKEN_SECRET} secret on GitHub, or on Railway if the worker runs it)."
             f"{once}</p></body></html>")
     return subject, body
 

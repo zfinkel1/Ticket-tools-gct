@@ -10,6 +10,7 @@ name: SeatGeek daily listing email
 # in the log) and everything private comes from repo secrets:
 #   SEATGEEK_SELLER_TOKEN, SG_ALERT_EMAIL_TO, SEATGEEK_CLIENT_ID (seat-map check),
 #   SENDGRID_API_KEY, FROM_EMAIL (already used by the other workflows)
+#   LFT (other company): SEATGEEK_SELLER_TOKEN_LFT, SG_ALERT_EMAIL_TO_LFT
 
 on:
   schedule:
@@ -34,13 +35,14 @@ concurrency:
 jobs:
   email:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Keep only the 9am Central run
         id: gate
         env:
           SCHEDULE: ${{ github.event.schedule }}
           HAS_SECRETS: ${{ secrets.SEATGEEK_SELLER_TOKEN != '' && secrets.SG_ALERT_EMAIL_TO != '' }}
+          HAS_LFT: ${{ secrets.SEATGEEK_SELLER_TOKEN_LFT != '' && secrets.SG_ALERT_EMAIL_TO_LFT != '' }}
         run: |
           if [ "$HAS_SECRETS" != "true" ]; then
             echo "go=0" >> "$GITHUB_OUTPUT"
@@ -52,6 +54,7 @@ jobs:
           if [ "$zone" = "CDT" ]; then want="7 14 * * *"; fi
           if [ -z "$SCHEDULE" ] || [ "$SCHEDULE" = "$want" ]; then
             echo "go=1" >> "$GITHUB_OUTPUT"
+            if [ "$HAS_LFT" = "true" ]; then echo "lft=1" >> "$GITHUB_OUTPUT"; fi
           else
             echo "go=0" >> "$GITHUB_OUTPUT"
             echo "Not the 9am run while Chicago is on $zone; skipping."
@@ -75,6 +78,27 @@ jobs:
           SEATGEEK_SELLER_TOKEN: ${{ secrets.SEATGEEK_SELLER_TOKEN }}
           SEATGEEK_CLIENT_ID: ${{ secrets.SEATGEEK_CLIENT_ID }}
           SG_ALERT_EMAIL_TO: ${{ secrets.SG_ALERT_EMAIL_TO }}
+          SG_SAMPLE_TO: ${{ secrets.SG_ALERT_EMAIL_TO }}
+          SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
+          FROM_EMAIL: ${{ secrets.FROM_EMAIL }}
+        run: python seatgeek_listings.py
+
+      # LFT (the other company): same check and email for its own SeatGeek account,
+      # to its own list. Runs even if the Gold Coast step failed; skipped until both
+      # LFT secrets exist (SEATGEEK_SELLER_TOKEN_LFT, SG_ALERT_EMAIL_TO_LFT).
+      - name: Check SeatGeek and send the LFT email
+        if: always() && steps.gate.outputs.go == '1' && steps.gate.outputs.lft == '1'
+        env:
+          SEND: "1"
+          SG_STATELESS: "1"
+          SG_QUIET: "1"
+          SG_SAMPLE: ${{ startsWith(github.ref_name, 'sample/') && '1' || '' }}
+          SG_COMPANY: "LFT"
+          SG_TOKEN_SECRET: "SEATGEEK_SELLER_TOKEN_LFT"
+          SEATGEEK_SELLER_TOKEN: ${{ secrets.SEATGEEK_SELLER_TOKEN_LFT }}
+          SEATGEEK_CLIENT_ID: ${{ secrets.SEATGEEK_CLIENT_ID }}
+          SG_ALERT_EMAIL_TO: ${{ secrets.SG_ALERT_EMAIL_TO_LFT }}
+          SG_SAMPLE_TO: ${{ secrets.SG_ALERT_EMAIL_TO }}
           SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
           FROM_EMAIL: ${{ secrets.FROM_EMAIL }}
         run: python seatgeek_listings.py
