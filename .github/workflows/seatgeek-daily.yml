@@ -18,6 +18,11 @@ on:
     - cron: "7 14 * * *"
     - cron: "7 15 * * *"
   workflow_dispatch:  # "Run workflow" button sends one right away
+  # A push to a sample/ branch sends ONE test email of that branch's version.
+  # Sample runs never email a goldcoasttickets.com address (SG_SAMPLE below,
+  # recipients() in seatgeek_listings.py), so only a personal inbox gets it.
+  push:
+    branches: ["sample/**"]
 
 permissions:
   contents: write  # only for the keepalive commit at the end
@@ -66,6 +71,7 @@ jobs:
           SEND: "1"
           SG_STATELESS: "1"
           SG_QUIET: "1"
+          SG_SAMPLE: ${{ startsWith(github.ref_name, 'sample/') && '1' || '' }}
           SEATGEEK_SELLER_TOKEN: ${{ secrets.SEATGEEK_SELLER_TOKEN }}
           SEATGEEK_CLIENT_ID: ${{ secrets.SEATGEEK_CLIENT_ID }}
           SG_ALERT_EMAIL_TO: ${{ secrets.SG_ALERT_EMAIL_TO }}
@@ -77,7 +83,7 @@ jobs:
       # no commits (this repo went quiet from July to December). An empty commit
       # every ~50 days keeps the daily email running. No data in it.
       - name: Keep the schedule alive
-        if: always() && steps.gate.outputs.go == '1'
+        if: always() && steps.gate.outputs.go == '1' && !startsWith(github.ref_name, 'sample/')
         run: |
           last=$(git log -1 --format=%ct)
           days=$(( ($(date +%s) - last) / 86400 ))

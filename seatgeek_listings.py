@@ -52,6 +52,11 @@ Env:
                           turns on the seat-map check and adds "what SeatGeek calls this
                           event" suggestions to unmatched listings. Without it both are skipped.
   SG_STATELESS, SG_QUIET  see above
+  SG_SAMPLE               1 = test email: "[SAMPLE]" subject, never sent to a goldcoasttickets.com
+                          address (the workflow sets it on a push to a sample/ branch)
+
+Daily email order (founder 12/14): 1. event mapping, 2. sections not on the seat
+map, 3. barcodes (its own part), 4. any other hidden reason (only when there is one).
 """
 import os, re, sys, json, csv, io, html, time, base64, difflib, itertools, urllib.request, urllib.error
 from urllib.parse import urlencode, quote
@@ -73,6 +78,9 @@ SENDGRID_API_KEY = os.environ.get("SENDGRID_API_KEY", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL") or "noreply@sportscardnetwork.ai"
 EMAIL_TO = os.environ.get("SG_ALERT_EMAIL_TO", "")
 STATELESS = os.environ.get("SG_STATELESS") == "1"
+# Sample run: the subject says [SAMPLE] and no team address gets it (see recipients()).
+SAMPLE = os.environ.get("SG_SAMPLE") == "1"
+TEAM_DOMAIN = "goldcoasttickets.com"
 QUIET = os.environ.get("SG_QUIET") == "1" or os.environ.get("GITHUB_ACTIONS") == "true"
 RETRY_WAIT_SEC = 300     # stateless mode: one retry of a failed pull after this long
 GRACE_MIN = int(os.environ.get("SG_GRACE_MIN", "30"))
@@ -592,13 +600,22 @@ def save_state(s):
 # ── Email ────────────────────────────────────────────────────────────────────
 
 def recipients():
-    return [e.strip() for e in EMAIL_TO.split(",") if e.strip()]
+    """SG_ALERT_EMAIL_TO, split. A sample run (SG_SAMPLE=1, a push to a sample/
+    branch) drops every team address, so a test email can only reach a
+    personal inbox, never the team."""
+    to = [e.strip() for e in EMAIL_TO.split(",") if e.strip()]
+    if SAMPLE:
+        to = [e for e in to if not e.lower().endswith("@" + TEAM_DOMAIN)]
+    return to
 
 
 def send_email(subject, html_body, csv_text=None, csv_name=None):
     to = recipients()
     if not (SENDGRID_API_KEY and to):
-        raise RuntimeError("SENDGRID_API_KEY and SG_ALERT_EMAIL_TO must be set to send.")
+        raise RuntimeError("SENDGRID_API_KEY and SG_ALERT_EMAIL_TO must be set to send"
+                           + (" (a sample run skips team addresses)." if SAMPLE else "."))
+    if SAMPLE:
+        subject = "[SAMPLE] " + subject
     payload = {
         "personalizations": [{"to": [{"email": e} for e in to]}],
         "from": {"email": FROM_EMAIL, "name": "GoldCoast SeatGeek Alert"},
@@ -700,10 +717,28 @@ def _suggest_html(sugs):
     return ('<div style="margin-top:4px;color:#555">SeatGeek has: ' + "; ".join(items) + "</div>")
 
 
-# Two kinds of problem, two colors (founder 12/11: make "not on the map" way clearer).
-HIDDEN_COLOR, HIDDEN_TINT = "#c0392b", "#fdecea"   # red: buyers can't see it at all
+# One color per part of the daily email (founder 12/11: make "not on the map" way
+# clearer; 12/14: event mapping first, then sections, then barcodes on their own).
+HIDDEN_COLOR, HIDDEN_TINT = "#c0392b", "#fdecea"   # red: event mapping, buyers can't see it at all
 MAP_COLOR, MAP_TINT = "#1a5fb4", "#e8f0fb"         # blue: for sale, but off the seat map
+BARCODE_COLOR, BARCODE_TINT = "#a14d00", "#fdf0e3" # orange: hidden until the barcodes are fixed
+OTHER_COLOR, OTHER_TINT = "#555555", "#f1f1f1"     # gray: any other reason SeatGeek sends
 OK_COLOR, OK_TINT = "#1e7e34", "#e9f6ec"
+
+EVENT_TYPES = {"no_event_match", "unmatched"}
+BARCODE_TYPES = {"no_barcodes", "barcode_errors"}
+
+
+def hidden_part(row):
+    """Which part of the daily email a hidden listing goes in. Event mapping wins
+    (it has to be fixed before anything else can be checked); the listing's other
+    reasons still show on it."""
+    types = {t for t, _ in row["pairs"]}
+    if types & EVENT_TYPES:
+        return "event"
+    if types & BARCODE_TYPES:
+        return "barcode"
+    return "other"
 
 
 def _event_blocks(rows_in, mark_new, why_label, accent="#999999"):
@@ -791,8 +826,118 @@ MAP_FAILED_HTML = ('<p style="font-size:14px;color:#c0392b;line-height:1.5">The 
                    "needs replacing.</p>")
 
 
+def _intro(text):
+    return f'<p style="font-size:15px;line-height:1.5">{html.escape(text)}</p>'
+
+
+def _more(total, shown):
+    return (f'<p style="color:#555">And {total - shown} more in the attached CSV.</p>'
+            if total > shown else "")
+
+
+def _daily_email(hidden_rows, total_listings, map_rows, track_new, map_stats):
+    """The daily email (founder 12/14): a summary up top, then one part per kind
+    of problem in the order the team fixes them: 1. event mapping, 2. sections
+    not on the seat map, 3. barcodes, on its own, and 4. anything else SeatGeek
+    sends (only when there is some). Each part keeps the per-event layout."""
+    parts = {"event": [], "barcode": [], "other": []}
+    for r in hidden_rows:
+        parts[hidden_part(r)].append(r)
+    ev, bc, ot = parts["event"], parts["barcode"], parts["other"]
+    m = len(map_rows)
+    stats = map_stats or {}
+    mapped = stats.get("mapped") or 0
+    map_ran = bool(mapped)
+    mark_new = bool(track_new)
+
+    def count_label(n, one, many):
+        return f"{n} {one if n == 1 else many}"
+
+    # Summary up top: one row per part, in the same order as the parts below.
+    top = _summary_row(len(ev), "event mapping. Hidden from buyers: SeatGeek can't match the event. Fix these first.",
+                       HIDDEN_COLOR, HIDDEN_TINT)
+    if map_ran:
+        top += _summary_row(m, "sections not on the seat map. Live, but buyers using the map may miss them.",
+                            MAP_COLOR, MAP_TINT)
+    else:
+        top += _note_row("Sections: the seat map check didn't run today.", MAP_COLOR, MAP_TINT)
+    top += _summary_row(len(bc), "barcodes. Hidden from buyers until the barcodes are fixed.",
+                        BARCODE_COLOR, BARCODE_TINT)
+    if ot:
+        top += _summary_row(len(ot), "hidden for another reason.", OTHER_COLOR, OTHER_TINT)
+
+    # 1. Event mapping.
+    out = _banner(f"1. Event mapping ({len(ev)})", "Hidden from buyers: SeatGeek can't match the event name, "
+                  "venue or date. Fix these first.", HIDDEN_COLOR)
+    if ev:
+        shown = ev[:MAX_ROWS_IN_EMAIL]
+        out += (_intro("Fix the event name, venue or date in Automatiq. Once SeatGeek gets the change and "
+                       "accepts it, the listing is live for buyers and drops off this email.") +
+                "".join(_event_blocks(shown, mark_new, "Why it's hidden", HIDDEN_COLOR)) +
+                _more(len(ev), len(shown)))
+    else:
+        out += _note_row("No event mapping problems today.", OK_COLOR, OK_TINT)
+
+    # 2. Sections (visible listings whose section or row isn't on SeatGeek's seat map).
+    out += _banner(f"2. Sections not on the seat map ({m if map_ran else 'not checked'})",
+                   "Live on SeatGeek, but the section or row doesn't match SeatGeek's seat map.", MAP_COLOR)
+    if m:
+        shown = map_rows[:MAX_ROWS_IN_EMAIL]
+        out += (_intro(f"Buyers browsing the map may not see {'these' if m != 1 else 'this one'}. Change the "
+                       f"section or row in Automatiq to the name on SeatGeek's map. Each listing shows the "
+                       f"closest names on the map.") +
+                "".join(_event_blocks(shown, False, "Why it's flagged", MAP_COLOR)) +
+                _more(m, len(shown)))
+    elif map_ran:
+        out += _note_row("No section problems today.", OK_COLOR, OK_TINT)
+    if map_failed(map_stats):
+        out += MAP_FAILED_HTML
+    elif not map_ran:
+        out += _intro("The seat map check didn't run, so section problems aren't listed today.")
+
+    # 3. Barcodes, on their own.
+    out += _banner(f"3. Barcodes ({len(bc)})", "Hidden from buyers until the barcodes are added or fixed.",
+                   BARCODE_COLOR)
+    if bc:
+        shown = bc[:MAX_ROWS_IN_EMAIL]
+        out += (_intro("These need barcodes added, or the venue rejected the barcodes. Each listing says which. "
+                       "Once SeatGeek accepts the barcodes, the listing is live for buyers and drops off "
+                       "this email.") +
+                "".join(_event_blocks(shown, mark_new, "Why it's hidden", BARCODE_COLOR)) +
+                _more(len(bc), len(shown)))
+    else:
+        out += _note_row("No barcode problems today.", OK_COLOR, OK_TINT)
+
+    # 4. Anything else SeatGeek sends (rare), so nothing is dropped.
+    if ot:
+        shown = ot[:MAX_ROWS_IN_EMAIL]
+        out += (_banner(f"4. Other hidden listings ({len(ot)})",
+                        "Hidden from buyers for a reason that isn't one of the above.", OTHER_COLOR) +
+                _intro("The reason comes from SeatGeek. Fix each one in Automatiq.") +
+                "".join(_event_blocks(shown, mark_new, "Why it's hidden", OTHER_COLOR)) +
+                _more(len(ot), len(shown)))
+
+    map_part = f" and the seat maps for {mapped:,} events" if mapped else ""
+    footer = f"Checked {total_listings:,} SeatGeek listings{map_part}."
+    if track_new:
+        footer += f" Listings hidden for less than {GRACE_MIN} minutes wait for the next email."
+    body = (f'<html><body style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:700px">'
+            f'{top}{out}<p style="font-size:11px;color:#999;margin-top:24px">{html.escape(footer)}</p>'
+            f"</body></html>")
+
+    bits = [count_label(len(ev), "event mapping", "event mapping"),
+            count_label(m, "section", "sections") if map_ran else "sections not checked",
+            count_label(len(bc), "barcode", "barcodes")]
+    if ot:
+        bits.append(f"{len(ot)} other")
+    subject = "SeatGeek daily: " + ", ".join(bits)
+    return subject, body
+
+
 def build_email(new_rows, still_hidden, total_listings, daily=False, map_rows=None, track_new=True,
                 map_stats=None):
+    if daily:
+        return _daily_email(new_rows, total_listings, map_rows or [], track_new, map_stats)
     map_rows = map_rows or []
     n, m = len(new_rows), len(map_rows)
     n_new = sum(1 for r in new_rows if r.get("new"))
