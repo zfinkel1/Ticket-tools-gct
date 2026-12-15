@@ -17,7 +17,7 @@ import os
 import sys
 import time
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 try:
     from zoneinfo import ZoneInfo
     CENTRAL = ZoneInfo("America/Chicago")
@@ -120,6 +120,116 @@ def maybe_run_seatgeek_check():
         print("[sg-alert] check timed out after 15 min, will try again next cycle", flush=True)
 
 
+# ── Day-before venue sales email ──────────────────────────────────────────────
+# Once a day at VENUE_ALERT_HOUR Central (default 6pm), venue_sales.py emails every
+# presale + public onsale opening TOMORROW at the venues in alert_venues.py, to
+# VENUE_ALERT_TO. Gated behind VENUE_ALERT_ENABLED=1 (off by default).
+# VENUE_ALERT_SEND_NOW=1 sends ONE test per Railway deployment (so leaving it on
+# can't repeat on restarts), marked "Test:" in the subject. The test never touches
+# the daily latch, so it can't block that day's real send.
+# The worker computes the latch day and the target day from the same clock read
+# and passes --day, so the email can never cover the wrong day.
+
+
+def _env_int(name, default, lo=None, hi=None):
+    """A typo in an optional knob must not crash-loop the whole watcher."""
+    raw = (os.environ.get(name) or "").strip()
+    try:
+        v = int(raw) if raw else default
+    except ValueError:
+        print(f"[worker] ignoring bad {name}={raw!r}, using {default}", flush=True)
+        v = default
+    if lo is not None and v < lo:
+        v = lo
+    if hi is not None and v > hi:
+        v = hi
+    return v
+
+
+VENUE_SALES = os.path.join(HERE, "venue_sales.py")
+VENUE_ALERT_HOUR = _env_int("VENUE_ALERT_HOUR", 18, 0, 23)
+VENUE_LASTSENT = os.path.join(STATE_DIR, "venue_sales_lastsent.txt")
+VENUE_TESTSENT = os.path.join(STATE_DIR, "venue_sales_testsent.txt")
+VENUE_RETRY_MIN = _env_int("VENUE_RETRY_MIN", 20, 5)  # minutes between retries, from the END of a run
+# venue_sales.py budgets its own reads (about 6 min worst case); this is the backstop.
+VENUE_RUN_TIMEOUT = 480
+_venue_last_attempt = 0.0  # epoch when the last daily attempt ENDED, this process
+_venue_test_done = False   # the SEND_NOW test is considered at most once per process
+_venue_sent_day = ""       # in-memory latch: holds even if the state-file write fails
+
+
+def _read_state(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def _write_state(path, value):
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(tmp, "w") as f:
+            f.write(value)
+        os.replace(tmp, path)  # a failed write can't leave an empty latch behind
+    except Exception as e:
+        print(f"[venue-sales] could not write state: {e}", flush=True)
+
+
+def _run_venue_sales(reason, day, test=False):
+    print(f"[venue-sales] sending for {day} ({reason})...", flush=True)
+    env = {**os.environ, "SEND": "1"}
+    env.pop("DAYS_AHEAD", None)  # belongs to presale_email.py
+    if test:
+        env["VENUE_ALERT_TEST"] = "1"
+    try:
+        r = subprocess.run([sys.executable, VENUE_SALES, "--day", day], cwd=HERE, env=env,
+                           check=False, timeout=VENUE_RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"[venue-sales] run timed out after {VENUE_RUN_TIMEOUT}s", flush=True)
+        return False
+    ok = r.returncode == 0
+    if not ok:
+        print(f"[venue-sales] not sent, exit {r.returncode}; will retry", flush=True)
+    return ok
+
+
+def maybe_run_venue_sales():
+    global _venue_last_attempt, _venue_test_done, _venue_sent_day
+    now = datetime.now(CENTRAL) if CENTRAL else datetime.now()
+    daystr = now.strftime("%Y-%m-%d")
+    target = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    if os.environ.get("VENUE_ALERT_SEND_NOW") == "1" and not _venue_test_done:
+        _venue_test_done = True  # one try per process, success or not
+        deploy = os.environ.get("RAILWAY_DEPLOYMENT_ID") or daystr
+        if _read_state(VENUE_TESTSENT) != deploy:  # one test per deployment
+            if _run_venue_sales("VENUE_ALERT_SEND_NOW test", target, test=True):
+                _write_state(VENUE_TESTSENT, deploy)
+        return
+
+    if os.environ.get("VENUE_ALERT_ENABLED") != "1":
+        return
+    if now.hour < VENUE_ALERT_HOUR:
+        return
+    # AT MOST ONE delivered email per calendar day: the dated latch is written ONLY
+    # after a successful send, and blocks any re-send for the rest of the day.
+    if _venue_sent_day == daystr or _read_state(VENUE_LASTSENT) == daystr:
+        return
+    # Failed sends retry, throttled from the END of the last run, until midnight Central.
+    if (time.time() - _venue_last_attempt) < VENUE_RETRY_MIN * 60:
+        return
+    _venue_last_attempt = time.time()
+    try:
+        ok = _run_venue_sales(f"daily {VENUE_ALERT_HOUR}:00 Central", target)
+    finally:
+        _venue_last_attempt = time.time()
+    if ok:
+        _venue_sent_day = daystr       # set FIRST, before touching disk
+        _write_state(VENUE_LASTSENT, daystr)  # latch ONLY on success
+
+
 print(f"[worker] starting — running the watcher every {LOOP_SECONDS}s "
       f"(per-site throttle governs actual fetch cadence)", flush=True)
 while True:
@@ -135,4 +245,8 @@ while True:
         maybe_run_seatgeek_check()
     except Exception as e:
         print(f"[sg-alert] trigger failed: {e}", flush=True)
+    try:
+        maybe_run_venue_sales()
+    except Exception as e:
+        print(f"[venue-sales] trigger failed: {e}", flush=True)
     time.sleep(LOOP_SECONDS)
