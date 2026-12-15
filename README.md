@@ -10,12 +10,12 @@ Edit `sites.py` to add or remove. Current config:
 - FrontGate Tickets (Webflow CMS) — festival ticketing, nationwide
 - Metro Chicago (RHP CMS) — individual venue
 - Rivers Casino Des Plaines (Scrapfly) — bot-protected venue
-- Tixr Chicago (Scrapfly)
 - TAO Nightclub Chicago
 - Radius Chicago (RSS)
 
 Ticketmaster venues were removed on 2026-12-15: their presales and onsales now
 come in the day-before sales email (`venue_sales.py`, venues in `alert_venues.py`).
+Tixr was removed the same day (too many alerts); its parser is still in `parsers/tixr.py` if it is ever wanted back.
 
 ## Add a new site
 
