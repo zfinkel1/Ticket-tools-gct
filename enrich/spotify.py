@@ -123,6 +123,14 @@ def _build_venue_at_pattern():
         "metro", "the rivers", "rivers", "tao", "the brothel",
         "aragon", "riv", "riviera", "salt shed", "park west",
         "house of blues", "hob", "empty bottle", "thalia hall",
+        # Ticketmaster venues removed from sites.py on 2026-12-15 (now covered by
+        # the day-before sales email). Kept here so a show title ending in
+        # at United Center (etc.) is still stripped exactly as before.
+        "byline bank aragon ballroom", "byline bank aragon", "rosemont theatre",
+        "rosemont", "house of blues chicago", "riviera theatre", "concord music hall",
+        "concord", "lincoln hall", "the vic theatre", "the vic", "subterranean",
+        "sleeping village", "avondale music hall", "avondale", "beat kitchen",
+        "united center", "allstate arena", "wintrust arena",
     }
     try:
         import importlib
